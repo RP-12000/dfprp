@@ -11,7 +11,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="hyprp.cpp">
+    <ClCompile Include="dfprp.cpp">
       <Filter>Host</Filter>
     </ClCompile>
   </ItemGroup>
@@ -24,7 +24,7 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <CopyFileToFolders Include="hyprp.cl">
+    <CopyFileToFolders Include="dfprp.cl">
       <Filter>OpenCL Kernels</Filter>
     </CopyFileToFolders>
   </ItemGroup>

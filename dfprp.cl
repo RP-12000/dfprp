@@ -1,4 +1,4 @@
-// hyprp: weighted real FFT mod 2^n - c (four-step W x H: fwdW, tail, invW). Two arithmetic modes:
+// dfprp: weighted real FFT mod 2^n - c (four-step W x H: fwdW, tail, invW). Two arithmetic modes:
 // - default (FP32 + M31): computed twice at once, in FP32 (approximate) and exactly in GF(p^2), p = M31 = 2^31 - 1
 //   (a "complex" NTT; i^2 = -1);
 // - FP64 (#define FP64): a plain double-precision complex FFT, for GPUs with full-rate FP64 (P100, V100, A100,
@@ -8,7 +8,7 @@
 // from the NTT, so the FP32 part only has to be accurate to +-p/2 and words can be ~15-17 bits wide.
 // GF(p) facts used: 2^31 == 1, so multiplying by a power of two is a 31-bit rotation; 1/2 = 2^30, 1/sqrt2 = 2^15;
 // 2 and c = 25 have odd order, so the DWT weights 2^(k/L) and c^(j/L) exist in GF(p).
-// The same source is compiled as OpenCL C or, with HYPRP_CUDA defined, as CUDA C++ (NVRTC); the macros below
+// The same source is compiled as OpenCL C or, with DFPRP_CUDA defined, as CUDA C++ (NVRTC); the macros below
 // hide the differences, so the kernel code uses only scalar components and these helpers.
 // Compile-time constants: W, H, NEXP, CC, TG, NH, WG, WSTAGES, HSTAGES, MU (= L^-1 mod 31), LOGN (= log2 N).
 // DIG16 (set by the host when no digit is wider than 16 bits): digits are stored as 16-bit pairs.
@@ -17,7 +17,7 @@
 // 2m+4 of element m+2, almost always 0). Both are packed into one 64-bit word per element, lo in the upper 40 bits
 // and q2 in the low 24 bits, so the carry array costs 8 bytes per element whatever the word size.
 
-#ifdef HYPRP_CUDA
+#ifdef DFPRP_CUDA
 typedef unsigned int uint;
 typedef unsigned long long ulong;  // long is 64-bit on the LP64 Linux targets
 #define KERNEL extern "C" __global__ void __launch_bounds__(WG)

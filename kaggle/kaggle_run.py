@@ -1,8 +1,8 @@
 # Kaggle runner for dfprp (GPU Fermat PRP of 2^n - c, FP32 + M31 hybrid FFT).
-# Builds dfprp (sources hyprp.cpp + hyprp.cl) on the Kaggle GPU image (with the CUDA backend when the CUDA toolkit is there, OpenCL otherwise) and
+# Builds dfprp on the Kaggle GPU image (with the CUDA backend when the CUDA toolkit is there, OpenCL otherwise) and
 # runs a self-test, a verification against Prime95, the T4-Hour benchmark, or a list of exponents (one queue per
 # GPU), resuming checkpoints and results from earlier notebook versions under /kaggle/input.
-# Called by kaggle/hyprp_kaggle.ipynb:
+# Called by kaggle/dfprp_kaggle.ipynb:
 #   python kaggle/kaggle_run.py --mode selftest|verify|bench|run [--c 25] [--exponents 3600029,3600061] [--hours 11.5]
 import argparse, glob, json, os, re, shutil, subprocess, threading, time
 
@@ -10,7 +10,6 @@ WORK = '/kaggle/working'
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = '/kaggle/temp/dfprp-build'
 PROG = 'dfprp'   # the program's name: executable, results' "program", checkpoint and log files
-SRC = 'hyprp'    # its source files: hyprp.cpp, hyprp.cl
 EXE = os.path.join(BUILD, PROG)
 
 KNOWN = {  # Prime95 30.19 PRP-3 residue-type 1 results for 2^n - 25 (from the project's results.json.txt)
@@ -28,6 +27,7 @@ RUNNING = []          # live dfprp processes, killed on Ctrl+C
 LIVE = {}             # GPU -> (n, log path) of the test it is running, for the progress lines
 SEEN = {}             # log path -> bytes of it already shown as progress lines
 PRECISION = []        # ['--fp64'] or ['--fp32'] to force dfprp's arithmetic (default: dfprp decides)
+PROGRESS = []         # [True] with --progress: show every progress line; otherwise one line per finished n + warnings
 STOP = threading.Event()
 lock = threading.Lock()
 
@@ -57,7 +57,7 @@ def cuda_flags():
     if not (inc and nvrtc and cuda):
         return None
     rp = os.path.dirname(nvrtc) + ('' if 'stubs' in cuda else ':' + os.path.dirname(cuda))
-    return f'-DHYPRP_CUDA -I{inc} {nvrtc} {cuda} -Wl,-rpath,{rp}'
+    return f'-DDFPRP_CUDA -I{inc} {nvrtc} {cuda} -Wl,-rpath,{rp}'
 
 
 def build():
@@ -83,9 +83,9 @@ def build():
         open(icd, 'w').write(nvcl + '\n')
         print('wrote', icd)
     inc = os.path.dirname(os.path.dirname(hdr))
-    shutil.copy(os.path.join(REPO, SRC + '.cl'), BUILD)  # the program loads hyprp.cl from the exe's folder
+    shutil.copy(os.path.join(REPO, PROG + '.cl'), BUILD)  # the program loads dfprp.cl from the exe's folder
     cmd = (f'g++ -O2 -std=c++17 -DCL_USE_DEPRECATED_OPENCL_1_1_APIS -DCL_USE_DEPRECATED_OPENCL_1_2_APIS '
-           f'-I{inc} {REPO}/{SRC}.cpp -o {EXE} {lib}')
+           f'-I{inc} {REPO}/{PROG}.cpp -o {EXE} {lib}')
     cf = cuda_flags()
     built = False
     if cf:
@@ -149,6 +149,8 @@ def short(dev, n, line):
     m = msg(line)
     lv = re.match(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC\+0 \[(\w+)\] ', line)
     t = stamp(lv.group(2), dev, lv.group(1)) if lv else stamp('INFO', dev)
+    if not PROGRESS:  # quiet (the default): only dfprp's warnings and errors get through, whatever they say
+        return f'{t}n={n} {m}' if lv and lv.group(2) in ('WARN', 'ERROR') else None
     p = re.search(r'iter (\d+)/(\d+) +([0-9.]+) ms/iter', m)
     if p:
         a, todo, ms = int(p.group(1)), int(p.group(2)), float(p.group(3))
@@ -348,8 +350,8 @@ def main(mode, exponents, c, hours):
     ngpu = gpu_count()
     deadline = t_start + hours * 3600
     say(f'{len(queue)} exponents to test on {ngpu} GPU(s); stopping at {hours} h')
-    say(f'progress every {REPORT} iterations, Gerbicz error check every 1,000,000; '
-        f'full logs in {WORK}/ckpt/{PROG}_<n>.log')
+    say((f'progress every {REPORT} iterations' if PROGRESS else 'one line per finished n (add --progress for '
+         f'progress lines)') + f', Gerbicz error check every 1,000,000; full logs in {WORK}/ckpt/{PROG}_<n>.log')
     ts = [threading.Thread(target=worker, args=(dev, queue, c, deadline, done), daemon=True)
           for dev in range(ngpu)]
     for t in ts:
@@ -377,7 +379,11 @@ if __name__ == '__main__':
     ap.add_argument('--hours', type=float, default=11.5)
     ap.add_argument('--precision', choices=['auto', 'fp64', 'fp32'], default='auto',
                     help='dfprp arithmetic: auto = FP64 on full-rate FP64 GPUs (A100, H100, ...), FP32+M31 elsewhere')
+    ap.add_argument('--progress', action='store_true',
+                    help='print every progress line of the running tests (default: one line per finished n)')
     a = ap.parse_args()
+    if a.progress:
+        PROGRESS.append(True)
     exps = [int(x) for x in re.split(r'[,\s]+', a.exponents) if x.strip().isdigit()]
     for f in glob.glob('/kaggle/input/**/exponents.txt', recursive=True):
         exps += [int(x) for x in open(f).read().split() if x.strip().isdigit()]

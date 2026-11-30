@@ -1,6 +1,6 @@
-// gpu_backend.h: the small GPU interface hyprp needs, implemented with OpenCL (any GPU) and, when compiled with
-// HYPRP_CUDA, with the CUDA driver API + NVRTC (NVIDIA). The kernel source is the same (hyprp.cl, written so it
-// compiles as OpenCL C and as CUDA C++); the CUDA build defines HYPRP_CUDA when compiling it with NVRTC.
+// gpu_backend.h: the small GPU interface dfprp needs, implemented with OpenCL (any GPU) and, when compiled with
+// DFPRP_CUDA, with the CUDA driver API + NVRTC (NVIDIA). The kernel source is the same (dfprp.cl, written so it
+// compiles as OpenCL C and as CUDA C++); the CUDA build defines DFPRP_CUDA when compiling it with NVRTC.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -16,7 +16,7 @@
 
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
-#ifdef HYPRP_CUDA
+#ifdef DFPRP_CUDA
 #include <cuda.h>
 #include <nvrtc.h>
 #endif
@@ -28,7 +28,7 @@ class Gpu {
 public:
     virtual ~Gpu() {}
     std::string name, backend;
-    bool fp64Fast = false;  // FP64 at half the FP32 rate (P100, V100, A100, H100, B200): hyprp's FP64 mode pays off
+    bool fp64Fast = false;  // FP64 at half the FP32 rate (P100, V100, A100, H100, B200): dfprp's FP64 mode pays off
     // the card's UUID as nvidia-smi writes it ("GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"); "" when the driver gives
     // none. It names the physical card: on Kaggle or Colab each session gets another one.
     std::string uuid;
@@ -189,7 +189,7 @@ public:
     void finish() override { clFinish(q); }
 };
 
-#ifdef HYPRP_CUDA
+#ifdef DFPRP_CUDA
 // ------------------------------------------------------------------ CUDA (driver API + NVRTC)
 class GpuCUDA : public Gpu {
     CUdevice dev = 0;
@@ -206,7 +206,7 @@ class GpuCUDA : public Gpu {
 
 public:
     static bool available() {
-        if (std::getenv("HYPRP_BACKEND") && std::string(std::getenv("HYPRP_BACKEND")) == "opencl") return false;
+        if (std::getenv("DFPRP_BACKEND") && std::string(std::getenv("DFPRP_BACKEND")) == "opencl") return false;
         if (cuInit(0) != CUDA_SUCCESS) return false;
         int n = 0;
         return cuDeviceGetCount(&n) == CUDA_SUCCESS && n > 0;
@@ -239,9 +239,9 @@ public:
         GCHECK(cuCtxSetCurrent(ctx), "CUDA");
     }
     bool build(const std::string& src, std::string& log) override {
-        std::string full = "#define HYPRP_CUDA 1\n" + src;
+        std::string full = "#define DFPRP_CUDA 1\n" + src;
         nvrtcProgram p;
-        GCHECK(nvrtcCreateProgram(&p, full.c_str(), "hyprp.cu", 0, nullptr, nullptr), "NVRTC");
+        GCHECK(nvrtcCreateProgram(&p, full.c_str(), "dfprp.cu", 0, nullptr, nullptr), "NVRTC");
         const std::string arch = "--gpu-architecture=compute_" + std::to_string(ccMajor * 10 + ccMinor);
         const char* o[2] = {arch.c_str(), "--std=c++17"};
         nvrtcResult r = nvrtcCompileProgram(p, 2, o);
@@ -335,7 +335,7 @@ public:
 #endif
 
 inline std::unique_ptr<Gpu> makeGpu(int devIdx, bool prof) {
-#ifdef HYPRP_CUDA
+#ifdef DFPRP_CUDA
     if (GpuCUDA::available()) return std::unique_ptr<Gpu>(new GpuCUDA(devIdx, prof));
 #endif
     return std::unique_ptr<Gpu>(new GpuCL(devIdx, prof));

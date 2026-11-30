@@ -2,8 +2,8 @@
 
 **All Purpose k·b^n+c PRP tester on GPU.** Version 1.0, developed on 2026.11.25 (the program prints this first).
 
-The GPU program is `dfprp` (sources `hyprp.cpp` and `hyprp.cl`; FP32 + M31 hybrid FFT): a Fermat PRP test, base 3, with the same residue Prime95
-reports for "PRP-3, residue-type 1". It runs through CUDA on NVIDIA GPUs (when built with `-DHYPRP_CUDA`) and
+The GPU program is `dfprp` (sources `dfprp.cpp` and `dfprp.cl`; FP32 + M31 hybrid FFT): a Fermat PRP test, base 3, with the same residue Prime95
+reports for "PRP-3, residue-type 1". It runs through CUDA on NVIDIA GPUs (when built with `-DDFPRP_CUDA`) and
 through OpenCL on every other GPU. Open `dfprp.slnx` in Visual Studio 2026, or run `build.bat` (Release by default;
 the Windows build uses OpenCL).
 
@@ -24,16 +24,18 @@ implemented yet.
 * Four-step FFT, W = 512 lines × H columns, three kernels per squaring (`fwdW`, `tail`, `invW`), two-level lazy
   carries, Gerbicz error check every B² iterations (B = 1000), checkpoint file `dfprp_<n>_<c>.ckpt`. Round-off
   above 0.42 inside a Gerbicz block makes that block be redone.
+  The final < B + 40 iterations have a Gerbicz check of their own (a chain with every exponent bit 1, from which the
+  result follows exactly), so every iteration is checked.
 * Digits are stored as 16-bit pairs while every digit fits (n ≤ 16 L), else 32-bit. The carry out of an element
   (about bits/word + log2(c) + 13 bits) is split into a part for the next element and a part for the one after,
   packed into one 64-bit word per element (8 bytes, whatever the word size).
-* `hyprp.cl` is written so it compiles as OpenCL C and as CUDA C++ (NVRTC); `gpu_backend.h` has the two backends.
+* `dfprp.cl` is written so it compiles as OpenCL C and as CUDA C++ (NVRTC); `gpu_backend.h` has the two backends.
 * **FP64 mode** (`--fp64`): the same transform as a plain double-precision complex FFT, no M31 part. It is meant for
   GPUs with full-rate FP64 (P100, V100, A100, H100, B200), which use it by default; everywhere else FP32 + M31 is
   the default (`--fp32` forces it). Both modes give the same residues. With c = 25 the weights c^(j/L) span a factor
   25, which costs FP64 about 2 bits/word, so it holds 0.7–1 bit/word less than FP32 + M31 at the same length.
 
-`dfprp.exe` loads `hyprp.cl` from its own folder at run time; the project copies it to `bin\<Configuration>\`.
+`dfprp.exe` loads `dfprp.cl` from its own folder at run time; the project copies it to `bin\<Configuration>\`.
 
 ## FFT lengths
 
@@ -71,7 +73,7 @@ dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32]
 * `-iters k -report k -prof`: time k squarings and print per-kernel times; `-L k` forces the FFT length 2^k.
 * `check.py n [c] [iters]` prints the expected RES64 with Python (small n only).
 * Debug's command line is a self-test: `20011 -nogec` must print RES64 `D6077DAFC085AB4C`.
-* `HYPRP_BACKEND=opencl` makes a CUDA build use OpenCL on NVIDIA too.
+* `DFPRP_BACKEND=opencl` makes a CUDA build use OpenCL on NVIDIA too.
 
 ## Benchmark and T4-Hours
 
@@ -84,7 +86,7 @@ seconds, and their time per iteration is close to the 16K time.
 
 ## Kaggle
 
-`kaggle/hyprp_kaggle.ipynb` clones this repository and runs `kaggle/kaggle_run.py`, which builds dfprp with g++
+`kaggle/dfprp_kaggle.ipynb` clones this repository and runs `kaggle/kaggle_run.py`, which builds dfprp with g++
 (CUDA + NVRTC when the toolkit is there, OpenCL otherwise). Use a GPU T4 x2 accelerator with Internet on and pick
 `MODE = 'selftest'` (build; known residues, including n above 16 bits/word and at 512K; speed of each GPU),
 `'verify'` (full tests of exponents Prime95 already did), `'bench'` (the T4-Hour benchmark, one GPU at a time) or

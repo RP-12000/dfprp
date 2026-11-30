@@ -1,4 +1,4 @@
-// logline.h: every line hyprp prints starts with the UTC time and a level, as in Mass Prime Siever's log:
+// logline.h: every line dfprp prints starts with the UTC time and a level, as in Mass Prime Siever's log:
 //   2026-11-25 06:20:01 UTC+0 [INFO] Gerbicz check OK at iteration 1000000
 // INFO and WARN go to stdout, FATAL (the run stops) to stderr; each line is flushed at once.
 #pragma once
@@ -41,7 +41,7 @@ inline void logFatal(const char* fmt, ...) {
     logLine(stderr, "FATAL", fmt, ap);
     va_end(ap);
 }
-// the message part of a line hyprp printed (the line itself if it has no "YYYY-MM-DD HH:MM:SS UTC+0 [LEVEL] " prefix)
+// the message part of a line dfprp printed (the line itself if it has no "YYYY-MM-DD HH:MM:SS UTC+0 [LEVEL] " prefix)
 inline const char* logMessage(const char* line) {
     if (std::strlen(line) > 27 && std::strncmp(line + 19, " UTC+0 [", 8) == 0) {
         const char* e = std::strchr(line + 27, ']');

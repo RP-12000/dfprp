@@ -1,11 +1,11 @@
-// hyprp: GPU Fermat PRP (base 3) for N = 2^n - c, with a weighted real FFT (IBDWT) where each transform is done
+// dfprp: GPU Fermat PRP (base 3) for N = 2^n - c, with a weighted real FFT (IBDWT) where each transform is done
 // twice in one pass: in plain FP32 (approximate) and exactly over GF(p^2), p = 2^31 - 1 (M31). The exact
 // convolution value is rebuilt from the M31 residue and the FP32 approximation, so ~16-18 bits per word fit.
 // FFT length L = 2^k. Gerbicz error check; checkpoint/resume.
 // usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]
 //        dfprp -bench [-dev i] [-quick] [-out file.json]
-// env:   HYPRP_BACKEND=opencl (use OpenCL even on NVIDIA when built with HYPRP_CUDA)
-// build: OpenCL only, or add -DHYPRP_CUDA and link -lcuda -lnvrtc to run on NVIDIA GPUs through CUDA
+// env:   DFPRP_BACKEND=opencl (use OpenCL even on NVIDIA when built with DFPRP_CUDA)
+// build: OpenCL only, or add -DDFPRP_CUDA and link -lcuda -lnvrtc to run on NVIDIA GPUs through CUDA
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -119,11 +119,11 @@ static bool nearFraction(uint64_t n, uint64_t L) {
 // so each (length, mode) is measured at an n inside its range, by running this program with -L k, two rounds, taking
 // the faster ms/iter of the last quarter of each run (steady state). Prints a table, the speed relative to a Tesla T4
 // and the T4-Hours a test costs, and writes JSON. Lengths below 16K are not measured: their tests take seconds, and
-// the time per iteration there is close to the 16K time. Works on any GPU hyprp runs on (CUDA or OpenCL).
+// the time per iteration there is close to the 16K time. Works on any GPU dfprp runs on (CUDA or OpenCL).
 // Unit of work: 1 T4-Hour = what one Tesla T4 card (running alone) computes in one hour. A test of n costs
 // n * T4_REF[length][mode] / 3.6e6 T4-Hours; a GPU's speed in T4-Hours per hour is its "x T4" score.
 // T4 reference ms/iter for 2^14 .. 2^21 words, modes 0..1: Kaggle Tesla T4 (CUDA backend, driver 580.178.04),
-// mean of the two T4s of one session, each running alone, 2026-11-25 (hyprp -bench).
+// mean of the two T4s of one session, each running alone, 2026-11-25 (dfprp -bench).
 static const double T4_REF[8][2] = {{0.0226, 0.02275}, {0.0254, 0.0253}, {0.0345, 0.03495}, {0.0591, 0.0592},
                                     {0.1115, 0.1129},  {0.26245, 0.2671}, {0.6413, 0.64455}, {1.32285, 1.3281}};
 static const char* const BENCH_MODE[2] = {"16-bit digits", "32-bit digits"};
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
         else if (a == "-fresh") resume = false;
         else { logFatal("bad arg %s", a.c_str()); return 1; }
     }
-    // ---- GPU: CUDA on NVIDIA (when built with HYPRP_CUDA), OpenCL otherwise. The arithmetic mode: FP64 on GPUs with
+    // ---- GPU: CUDA on NVIDIA (when built with DFPRP_CUDA), OpenCL otherwise. The arithmetic mode: FP64 on GPUs with
     // full-rate FP64 (or --fp64), FP32 + M31 elsewhere (or --fp32).
     std::unique_ptr<Gpu> gpu = makeGpu(devIdx, prof);
     const bool fp64 = fp64Arg >= 0 ? fp64Arg == 1 : gpu->fp64Fast;
@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
     const uint32_t WGc = 128;
     logInfo("n=%u c=%lld  L=%llu (%.3f bits/word)  W=%u H=%u TG=%u WG=%u  [%s]", n, cc, (unsigned long long)L,
             (double)n / L, W, H, TGc, WGc, fp64 ? "FP64" : "FP32+M31");
-    // radix-8/4/2 Stockham stages of a power-of-two line FFT, as STW(R, PS) / STH(R, PS) items for hyprp.cl
+    // radix-8/4/2 Stockham stages of a power-of-two line FFT, as STW(R, PS) / STH(R, PS) items for dfprp.cl
     auto stages = [](uint32_t P, const char* tag) {
         std::string out;
         uint32_t ps = 1, rest = P;
@@ -394,8 +394,8 @@ int main(int argc, char** argv) {
     std::string exe_dir = argv[0];
     auto pos = exe_dir.find_last_of("\\/");
     exe_dir = pos == std::string::npos ? "" : exe_dir.substr(0, pos + 1);
-    std::ifstream kf(exe_dir + "hyprp.cl");
-    if (!kf) { logFatal("cannot open hyprp.cl"); return 1; }
+    std::ifstream kf(exe_dir + "dfprp.cl");
+    if (!kf) { logFatal("cannot open dfprp.cl"); return 1; }
     std::stringstream ss;
     ss << kf.rdbuf();
     const uint32_t NH = (uint32_t)(L / 512 + 2);
@@ -841,8 +841,56 @@ int main(int argc, char** argv) {
             copyNum(X, Xs);
         }
     }
-    // remaining iterations (< B not covered by GEC, plus the 40 low bits): run twice and compare
+    // The remaining R iterations (< B left over, plus the 40 low exponent bits, where mulc is not always 3). From the
+    // same start, a chain with mulc = 3 throughout gives V = 3^(2^n - 1) after R iterations; it runs on to a block
+    // boundary and is verified by a Gerbicz check of its own. The result is 3^(2^n - 1 - c), so result * 3^c must be V
+    // (computed exactly on the CPU): this ties the result to the verified chain.
     inGec = false;
+    const long long R = total - it;
+    const bool viaChain = cc >= 0 && cc <= 20000;
+    auto times3pow = [&](std::vector<uint32_t> v, long long e) {  // v * 3^e mod 2^n - c
+        const size_t nl = n / 32;
+        const uint32_t nb = n % 32;
+        v.resize(std::max<size_t>(K, nl + 1) + 2, 0);
+        auto reduce = [&]() {  // 2^n = c: fold the bits from n on back in until there are none
+            for (;;) {
+                uint64_t hi = v[nl] >> nb;
+                for (size_t i = nl + 1; i < v.size() && i <= nl + 1; ++i)
+                    if (v[i]) hi |= (uint64_t)v[i] << (32 * (i - nl) - nb);
+                if (!hi) break;
+                v[nl] &= nb ? (1u << nb) - 1 : 0u;
+                for (size_t i = nl + 1; i < v.size(); ++i) v[i] = 0;
+                uint64_t carry = hi * (uint64_t)cc;  // hi < 2^31, c <= 20000
+                for (size_t i = 0; i < v.size() && carry; ++i) {
+                    carry += v[i];
+                    v[i] = (uint32_t)carry;
+                    carry >>= 32;
+                }
+            }
+        };
+        while (e > 0) {
+            uint32_t m = 1;
+            for (int i = 0; i < 19 && e > 0; ++i, --e) m *= 3;  // 3^19 < 2^31
+            uint64_t carry = 0;
+            for (auto& x : v) {
+                carry += (uint64_t)x * m;
+                x = (uint32_t)carry;
+                carry >>= 32;
+            }
+            reduce();
+        }
+        // v < 2^n now; subtract 2^n - c once if v is not below it
+        std::vector<uint32_t> t(v);
+        uint64_t carry = (uint64_t)cc;
+        for (size_t i = 0; i < t.size() && carry; ++i) {
+            carry += t[i];
+            t[i] = (uint32_t)carry;
+            carry >>= 32;
+        }
+        if ((t[nl] >> nb) & 1) { t[nl] &= nb ? (1u << nb) - 1 : 0u; v = t; }
+        v.resize(K, 0);
+        return v;
+    };
     std::vector<uint32_t> r1, r2;
     copyNum(Xs, X);
     bool agreed = false;
@@ -851,9 +899,46 @@ int main(int argc, char** argv) {
         for (long long j = it; j < total; ++j) { sqr(X, mulcOf(j)); throttle(); }
         gpu->finish();
         auto r = canon(X);
-        if ((!r1.empty() && r == r1) || (!r2.empty() && r == r2)) { r1 = r; agreed = true; }
-        else if (r1.empty()) r1 = r;
-        else r2 = r;
+        if (!viaChain) {  // a large c: run twice and compare
+            if ((!r1.empty() && r == r1) || (!r2.empty() && r == r2)) { r1 = r; agreed = true; }
+            else if (r1.empty()) r1 = r;
+            else r2 = r;
+            continue;
+        }
+        long long B2 = 1;
+        while (B2 * B2 < R) ++B2;
+        const long long blocks = (R + B2 - 1) / B2;
+        std::vector<uint32_t> V;
+        copyNum(X, Xs);
+        setSmall(Dg, 1);
+        mul(Dg, X, 3);
+        long long done = 0;
+        for (long long b = 0; b < blocks; ++b) {
+            for (long long k = 0; k < B2; ++k) {
+                sqr(X, 3);
+                throttle();
+                if (++done == R) V = canon(X);
+            }
+            if (b == blocks - 1) copyNum(Tg, Dg);
+            mul(Dg, X, 3);
+            throttle();
+        }
+        for (long long k = 0; k < B2; ++k) { sqr(Tg, 1); throttle(); }
+        mul(Tg, Xs, 3);
+        gpu->finish();
+        uint32_t e2 = 0;
+        gpu->read(bErr, 4, &e2);
+        const double err = e2 / 4294967295.0;
+        const bool chainOk = canon(Tg) == canon(Dg), resOk = times3pow(r, cc) == V;
+        if (err <= 0.42 && chainOk && resOk) {
+            r1 = r;
+            agreed = true;
+            logInfo("Gerbicz check OK at iteration %lld", total);
+        } else {
+            gpu->write(bErr, 0, 4, &zero);
+            logWarn("Gerbicz check FAILED on the final %lld iterations (chain %s, result %s, round-off %.4f): redone", R,
+                    chainOk ? "ok" : "wrong", resOk ? "ok" : "wrong", err);
+        }
     }
     if (!agreed) { logFatal("final iterations not reproducible"); return 5; }
     progress(total, "final");
