@@ -12,4 +12,4 @@ workers_dev = true
 [[d1_databases]]
 binding = "DB"
 database_name = "dfprp-work"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "a0ff16e8-6106-455f-be2c-1327b9507fb6"
