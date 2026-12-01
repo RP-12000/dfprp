@@ -3,6 +3,7 @@
 // convolution value is rebuilt from the M31 residue and the FP32 approximation, so ~16-18 bits per word fit.
 // FFT length L = 2^k. Gerbicz error check; checkpoint/resume.
 // usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]
+//              [--fused]   (chain squarings with the carryFused kernel: two kernels per squaring instead of three)
 //        dfprp -bench [-dev i] [-quick] [-out file.json]
 // env:   DFPRP_BACKEND=opencl (use OpenCL even on NVIDIA when built with DFPRP_CUDA)
 // build: OpenCL only, or add -DDFPRP_CUDA and link -lcuda -lnvrtc to run on NVIDIA GPUs through CUDA
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -132,6 +134,7 @@ static int runBench(int argc, char** argv) {
     int dev = 0;
     bool quick = false;
     int fp64Arg = -1;  // -1: as the GPU suggests (FP64 on full-rate FP64 GPUs)
+    bool fusedArg = false;
     std::string out;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -140,12 +143,13 @@ static int runBench(int argc, char** argv) {
         else if (a == "-out" && i + 1 < argc) out = argv[++i];
         else if (a == "--fp64" || a == "-fp64") fp64Arg = 1;
         else if (a == "--fp32" || a == "-fp32") fp64Arg = 0;
+        else if (a == "--fused" || a == "-fused") fusedArg = true;
         else { logFatal("bad arg %s", a.c_str()); return 1; }
     }
     if (fp64Arg < 0) fp64Arg = makeGpu(dev, false)->fp64Fast ? 1 : 0;
     const bool fp64 = fp64Arg == 1;
-    const char* const modeArg = fp64 ? "--fp64" : "--fp32";
-    logInfo("benchmark of the %s mode", fp64 ? "FP64" : "FP32+M31");
+    const char* const modeArg = fp64 ? (fusedArg ? "--fp64 --fused" : "--fp64") : (fusedArg ? "--fp32 --fused" : "--fp32");
+    logInfo("benchmark of the %s mode%s", fp64 ? "FP64" : "FP32+M31", fusedArg ? ", carryFused" : "");
     if (out.empty()) out = "dfprp_bench_dev" + std::to_string(dev) + ".json";
     const double scale = quick ? 0.25 : 1.0;
     const uint32_t K0 = 14, K1 = 21;
@@ -281,8 +285,8 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "-bench") return runBench(argc, argv);
     if (argc < 2) {
         std::printf("usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]\n"
-                    "             [--fp64 | --fp32]\n"
-                    "       dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32]\n");
+                    "             [--fp64 | --fp32] [--fused]\n"
+                    "       dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32] [--fused]\n");
         return 1;
     }
     const uint32_t n = (uint32_t)std::atoi(argv[1]);
@@ -297,6 +301,7 @@ int main(int argc, char** argv) {
     int GB = 1000;  // Gerbicz block size (check every GB^2 iterations)
     bool gec = true, resume = true;
     int fp64Arg = -1;  // -1: FP64 on GPUs with full-rate FP64, FP32+M31 elsewhere; --fp64 / --fp32 force one
+    bool fused = false;  // --fused: chain squarings with carryFused
     for (; ai < argc; ++ai) {
         std::string a = argv[ai];
         if (a == "--fp64" || a == "-fp64") fp64Arg = 1;
@@ -309,6 +314,7 @@ int main(int argc, char** argv) {
         else if (a == "-B" && ai + 1 < argc) GB = std::atoi(argv[++ai]);
         else if (a == "-nogec") gec = false;
         else if (a == "-fresh") resume = false;
+        else if (a == "--fused" || a == "-fused") fused = true;
         else { logFatal("bad arg %s", a.c_str()); return 1; }
     }
     // ---- GPU: CUDA on NVIDIA (when built with DFPRP_CUDA), OpenCL otherwise. The arithmetic mode: FP64 on GPUs with
@@ -402,7 +408,8 @@ int main(int argc, char** argv) {
     // digits are stored as 16-bit pairs when every (balanced) digit fits in int16, i.e. n <= 16 L
     const bool dig16 = (n + L - 1) / L <= 16;
     const size_t DB = dig16 ? 4 : 8;  // bytes per element of the digit array
-    logInfo("options: digits %s, %s", dig16 ? "16-bit" : "32-bit", fp64 ? "FP64" : "FP32+M31");
+    logInfo("options: digits %s, %s%s", dig16 ? "16-bit" : "32-bit", fp64 ? "FP64" : "FP32+M31",
+            fused ? ", carryFused" : "");
     uint32_t MUc = 0;
     for (uint32_t u = 1; u < 31; ++u) if ((L % 31) * u % 31 == 1) MUc = u;
     {
@@ -437,7 +444,7 @@ int main(int argc, char** argv) {
         }
     }
     GpuKernel kF = gpu->kernel("fwdW"), kT = gpu->kernel("tail"), kTF = gpu->kernel("tailFwd");
-    GpuKernel kTM = gpu->kernel("tailMul"), kI = gpu->kernel("invW");
+    GpuKernel kTM = gpu->kernel("tailMul"), kI = gpu->kernel("invW"), kCF = gpu->kernel("carryFused");
 
     // ---- tables: twiddles as (FP32 complex, GF(p^2) element) or, in FP64 mode, double complex; weights as (FP32
     // factor, GF(p) factor) or a double. Both kinds of entry take the same room (16 and 8 bytes).
@@ -511,6 +518,10 @@ int main(int argc, char** argv) {
     GpuBuf bA = mk(16 * NC, nullptr), bA2 = mk(16 * NC, nullptr);
     uint32_t zero = 0;
     GpuBuf bErr = mk(4, &zero);
+    // carryFused: the carries in transit (one packed word per element) and one flag per line + a failure flag
+    std::vector<uint32_t> flagsH(H + 1, 0);
+    GpuBuf bSh = mk(8 * NC, nullptr), bFlags = mk(4 * (H + 1), flagsH.data());
+    std::function<void()> flush = [] {};  // writes back the digits of a number whose squarings are chained
 
     struct Num { GpuBuf D, CY; };
     std::vector<int32_t> Dh(2 * NC, 0);
@@ -543,6 +554,7 @@ int main(int argc, char** argv) {
     };
     auto mkNum = [&]() { return Num{mk(DB * NC, nullptr), mk(8 * NC, nullptr)}; };
     auto setSmall = [&](Num a, int v) {  // a = v (small)
+        flush();
         std::vector<int32_t> d(2 * NC, 0);
         std::vector<int64_t> cy(2 * NC, 0);
         d[0] = v;
@@ -550,6 +562,7 @@ int main(int argc, char** argv) {
         writeCY(a.CY, cy.data());
     };
     auto copyNum = [&](Num dst, Num src) {
+        flush();
         gpu->copy(dst.D, src.D, DB * NC);
         gpu->copy(dst.CY, src.CY, 8 * NC);
     };
@@ -576,13 +589,22 @@ int main(int argc, char** argv) {
     gpu->setArg(kI, 8, bErr);
     gpu->setArg(kI, 9, bIT);
     gpu->setArg(kF, 7, bIT);
+    gpu->setArg(kCF, 0, bA);
+    gpu->setArg(kCF, 1, bSh);
+    gpu->setArg(kCF, 2, bWT);
+    gpu->setArg(kCF, 3, bTwW);
+    gpu->setArg(kCF, 4, bTwN1);
+    gpu->setArg(kCF, 5, bTwN2);
+    gpu->setArg(kCF, 7, bErr);
+    gpu->setArg(kCF, 8, bIT);
+    gpu->setArg(kCF, 9, bFlags);
 
     const size_t WGS = WGc;
     const size_t gF = H, gT = W / (2 * TGc), gI = H;  // work-groups per kernel
     GpuBuf curF, curFout, curI;
     int curMul = -1;
     bool profNow = false;
-    double tF = 0, tT = 0, tI = 0;
+    double tF = 0, tT = 0, tI = 0, tCF = 0;
     long long nprof = 0;
     auto enq = [&](GpuKernel k, size_t groups, double* acc) { gpu->launch(k, groups, WGS, profNow ? acc : nullptr); };
     auto fwd = [&](Num a, GpuBuf out) {
@@ -603,12 +625,51 @@ int main(int argc, char** argv) {
         if (mulc != curMul) { gpu->setArg(kI, 7, (int32_t)mulc); curMul = mulc; }
         enq(kI, gI, &tI);
     };
+    // --fused: consecutive squarings of one number are chained. After the tail kernel the number stays in bA; the
+    // next squaring of it starts with carryFused (inverse line FFT + carries of the previous squaring, forward line
+    // FFT of this one) instead of invW + fwdW. flush() ends a chain with invW, which writes the digits back; every
+    // other use of a number calls it first.
+    bool chain = false;
+    Num chainNum{};
+    int chainMul = 1, curMulCF = -1;
+    uint32_t epoch = 0;
+    const size_t gCF = (size_t)H + 2;
+    flush = [&]() {
+        if (chain) {
+            chain = false;
+            inv(chainNum, chainMul);
+        }
+    };
     auto sqr = [&](Num a, int mulc) {  // a = a^2 * mulc
-        fwd(a, bA);
+        if (chain && chainNum.D == a.D) {
+            if (chainMul != curMulCF) { gpu->setArg(kCF, 6, (int32_t)chainMul); curMulCF = chainMul; }
+            gpu->setArg(kCF, 10, ++epoch);
+            enq(kCF, gCF, &tCF);
+        } else {
+            flush();
+            fwd(a, bA);
+        }
         enq(kT, gT, &tT);
-        inv(a, mulc);
+        if (fused) {
+            chain = true;
+            chainNum = a;
+            chainMul = mulc;
+        } else {
+            inv(a, mulc);
+        }
+    };
+    // true when a carryFused work-group gave up waiting for its neighbours' carries (work-groups not started in
+    // order on this driver): everything since the last check is void, and carryFused is not used any more
+    auto fusedFailed = [&]() {
+        if (!fused) return false;
+        gpu->read(bFlags, 4 * (H + 1), flagsH.data());
+        if (!flagsH[H]) return false;
+        logWarn("carryFused: a work-group waited too long for its neighbours' carries; going on without --fused");
+        fused = chain = false;
+        return true;
     };
     auto mul = [&](Num a, Num b, int mulc) {  // a = a * b * mulc
+        flush();
         fwd(b, bA2);
         enq(kTF, gT, &tT);
         fwd(a, bA);
@@ -621,6 +682,7 @@ int main(int argc, char** argv) {
     const size_t K = (n + 31) / 32 + 1;
     auto Bj = [&](uint64_t j) { return ((uint64_t)n * j + L - 1) / L; };
     auto canon = [&](Num a) {
+        flush();
         readD(a.D);
         readCY(a.CY);
         std::vector<int64_t> acc(K + 3, 0);
@@ -698,6 +760,14 @@ int main(int argc, char** argv) {
     long long todo = total;
     bool inGec = false, suspect = false;  // round-off above 0.42 inside a Gerbicz block forces that block to be redone
     auto progress = [&](long long done, const char* tag) {
+        flush();
+        if (fusedFailed()) {
+            if (!inGec) {
+                logFatal("carryFused failed on this GPU/driver: run without --fused");
+                std::exit(6);
+            }
+            suspect = true;
+        }
         uint32_t e2 = 0;
         gpu->read(bErr, 4, &e2);
         gpu->write(bErr, 0, 4, &zero);
@@ -756,8 +826,8 @@ int main(int argc, char** argv) {
         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         logInfo("done %lld iterations in %.2f s  (%.4f ms/iter)", todo, el, 1000.0 * el / todo);
         if (nprof)
-            logInfo("kernel ms (avg of %lld): fwdW %.4f  tail %.4f  invW %.4f  sum %.4f", nprof, tF / nprof, tT / nprof,
-                    tI / nprof, (tF + tT + tI) / nprof);
+            logInfo("kernel ms (avg of %lld): fwdW %.4f  tail %.4f  invW %.4f  carryFused %.4f  sum %.4f", nprof,
+                    tF / nprof, tT / nprof, tI / nprof, tCF / nprof, (tF + tT + tI + tCF) / nprof);
         printRes(canon(X), todo == total);
         return 0;
     }
@@ -768,6 +838,7 @@ int main(int argc, char** argv) {
     const long long G = (long long)n - 41;
     long long it = 0;
     auto saveCk = [&](long long iter) {
+        flush();
         readD(X.D);
         readCY(X.CY);
         std::string tmp = std::string(ckname) + ".tmp";
@@ -828,6 +899,7 @@ int main(int argc, char** argv) {
                 suspect = true;
             }
         }
+        if (fusedFailed()) suspect = true;
         bool ok = !suspect && canon(Tg) == canon(Dg);
         suspect = false;
         if (ok) {
@@ -899,6 +971,7 @@ int main(int argc, char** argv) {
         for (long long j = it; j < total; ++j) { sqr(X, mulcOf(j)); throttle(); }
         gpu->finish();
         auto r = canon(X);
+        if (fusedFailed()) continue;  // this attempt is void; the next one runs without carryFused
         if (!viaChain) {  // a large c: run twice and compare
             if ((!r1.empty() && r == r1) || (!r2.empty() && r == r2)) { r1 = r; agreed = true; }
             else if (r1.empty()) r1 = r;
@@ -930,7 +1003,7 @@ int main(int argc, char** argv) {
         gpu->read(bErr, 4, &e2);
         const double err = e2 / 4294967295.0;
         const bool chainOk = canon(Tg) == canon(Dg), resOk = times3pow(r, cc) == V;
-        if (err <= 0.42 && chainOk && resOk) {
+        if (!fusedFailed() && err <= 0.42 && chainOk && resOk) {
             r1 = r;
             agreed = true;
             logInfo("Gerbicz check OK at iteration %lld", total);

@@ -1,4 +1,5 @@
-// dfprp: weighted real FFT mod 2^n - c (four-step W x H: fwdW, tail, invW). Two arithmetic modes:
+// dfprp: weighted real FFT mod 2^n - c (four-step W x H: fwdW, tail, invW; carryFused = invW + the next fwdW).
+// Two arithmetic modes:
 // - default (FP32 + M31): computed twice at once, in FP32 (approximate) and exactly in GF(p^2), p = M31 = 2^31 - 1
 //   (a "complex" NTT; i^2 = -1);
 // - FP64 (#define FP64): a plain double-precision complex FFT, for GPUs with full-rate FP64 (P100, V100, A100,
@@ -26,6 +27,7 @@ typedef unsigned long long ulong;  // long is 64-bit on the LP64 Linux targets
 #define LDS __shared__
 #define DEVFN static __device__ __forceinline__
 #define BARRIER() __syncthreads()
+#define GFENCE() __threadfence()
 DEVFN uint group_id() { return blockIdx.x; }
 DEVFN uint local_id() { return threadIdx.x; }
 DEVFN float4 F4(float a, float b, float c, float d) { return make_float4(a, b, c, d); }
@@ -47,6 +49,8 @@ DEVFN float U2F(uint u) { return __uint_as_float(u); }
 #define FMAXF fmaxf
 #define LDEXPF ldexpf
 DEVFN uint atom_max(uint* p, uint v) { return atomicMax(p, v); }
+DEVFN uint atom_xchg(volatile uint* p, uint v) { return atomicExch((uint*)p, v); }
+DEVFN uint atom_or(volatile uint* p, uint v) { return atomicOr((uint*)p, v); }
 #else
 #ifdef FP64
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -58,6 +62,7 @@ DEVFN uint atom_max(uint* p, uint v) { return atomicMax(p, v); }
 #define LDS __local
 #define DEVFN inline __attribute__((always_inline))
 #define BARRIER() barrier(CLK_LOCAL_MEM_FENCE)
+#define GFENCE() mem_fence(CLK_GLOBAL_MEM_FENCE)
 #define group_id() ((uint)get_group_id(0))
 #define local_id() ((uint)get_local_id(0))
 #define F4(a, b, c, d) ((float4)((a), (b), (c), (d)))
@@ -78,6 +83,8 @@ typedef long CS;  // packed carry
 #define FMAXF fmax
 #define LDEXPF ldexp
 #define atom_max atomic_max
+#define atom_xchg atomic_xchg
+#define atom_or atomic_or
 #endif
 
 #define NC (W * H)
@@ -449,4 +456,84 @@ KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT
     atom_max(&lerr, (uint)(emax * 4294967295.0f));
     BARRIER();
     if (t == 0) atom_max(maxerr, lerr);
+}
+
+// ---- carryFused: invW of one squaring and fwdW of the next in one launch. The digits stay in registers; only the
+// carries pass through memory (SH, 8 bytes per element), because element m takes them from elements m-1 and m-2,
+// which are in lines h-1 and h-2. One work-group per line, H + 2 groups:
+//   group g < H     line g: inverse FFT, round, publish the carries, raise flags[g] = epoch;
+//   groups 0 and 1  stop there (their lines need the carries of the last lines);
+//   groups 2..H-1   then wait for flags[g-1] and flags[g-2], add those carries, forward FFT, store;
+//   groups H, H+1   lines 0 and 1 again: recompute the digits, wait for the last two lines (and for the group that
+//                   published this line, so that it has read the line before it is overwritten), forward FFT, store.
+// A group only waits for lines that never wait themselves, so with work-groups started in increasing order nothing
+// can block. The wait is bounded all the same: after SPIN_MAX polls a group gives up and raises flags[H]; the host
+// then redoes the work without this kernel.
+#define NE ((W + WG - 1) / WG)
+#define SPIN_MAX (1u << 20)
+DEVFN uint waitLine(volatile GLOBAL uint* flags, uint line, uint epoch) {
+    for (uint s = 0; s < SPIN_MAX; ++s) {
+        if ((int)(atom_or(&flags[line], 0u) - epoch) >= 0) return 1u;
+        if ((s & 1023u) == 1023u && atom_or(&flags[H], 0u) != 0u) break;  // another group gave up already
+    }
+    atom_xchg(&flags[H], 1u);
+    return 0u;
+}
+KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOBAL const C* twW,
+                  GLOBAL const C* twN1, GLOBAL const C* twN2, const int mulc, GLOBAL uint* maxerr,
+                  GLOBAL const uint* IT, volatile GLOBAL uint* flags, const uint epoch) {
+    LDS C s1[W];
+    LDS uint lerr;
+    LDS uint lok;
+    const uint g = group_id(), t = local_id();
+    const uint h = g < H ? g : g - H;
+    if (t == 0) lerr = 0;
+    for (uint kw = t; kw < W; kw += WG) s1[kw] = cmul(A[h * W + kw], conjg(TWN(h * kw)));
+    BARRIER();
+#define NB_ 1
+    FFTW_RUN(s1, twW, -1)
+#undef NB_
+    int2 dg[NE];
+    float emax = 0;
+    for (uint w = t, i = 0; w < W; w += WG, ++i) {
+        long cy[2];
+        emax = FMAXF(emax, unweigh(WT, IT, h + H * w, s1[w], mulc, &dg[i], cy));
+        if (g < H) SH[h * W + w] = packCY(cy[0], cy[1]);
+    }
+    if (g < H) {
+        atom_max(&lerr, (uint)(emax * 4294967295.0f));
+        GFENCE();
+        BARRIER();
+        if (t == 0) {
+            atom_max(maxerr, lerr);
+            atom_xchg(&flags[h], epoch);
+        }
+    }
+    if (g < 2u) return;
+    if (t == 0) {
+        uint ok = waitLine(flags, (h + H - 1) % H, epoch);
+        if (ok) ok = waitLine(flags, (h + H - 2) % H, epoch);
+        if (ok && g >= H) ok = waitLine(flags, h, epoch);
+        lok = ok;
+    }
+    BARRIER();
+    GFENCE();
+    if (!lok) return;
+    for (uint w = t, i = 0; w < W; w += WG, ++i) {
+        const uint m = h + H * w;
+        const uint m1 = m == 0 ? NC - 1 : m - 1;
+        const uint m2 = m < 2 ? m + NC - 2 : m - 2;
+        const long cin = cyLo(SH[(m1 % H) * W + m1 / H]) * (m == 0 ? CC : 1) +
+                         cyHi(SH[(m2 % H) * W + m2 / H]) * (m < 2 ? CC : 1);
+        uint ce0, B1 = Bpos(IT, 2 * m + 1, &ce0), B0 = Bpos(IT, 2 * m, &ce0);
+        long c0;
+        long d0 = bal((long)dg[i].x + cin, B1 - B0, &c0);
+        long d1 = (long)dg[i].y + c0;
+        s1[w] = weighed(WT, IT, m, d0, d1);
+    }
+    BARRIER();
+#define NB_ 1
+    FFTW_RUN(s1, twW, 1)
+#undef NB_
+    for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = cmul(s1[kw], TWN(h * kw));
 }

@@ -60,12 +60,17 @@ are refused.
 ## Running
 
 ```
-dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gerbicz_block] [-nogec] [-fresh] [-dev i] [--fp64 | --fp32]
-dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32]
+dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gerbicz_block] [-nogec] [-fresh] [-dev i] [--fp64 | --fp32] [--fused]
+dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32] [--fused]
 ```
 
 * `--fp64` / `--fp32` choose the arithmetic; without them it follows the GPU (FP64 on full-rate FP64 GPUs). A
   checkpoint written in one mode resumes in the other when its FFT length is long enough there.
+* `--fused` (experimental, off by default): a chain of squarings uses the `carryFused` kernel, which does the inverse
+  line FFT and carries of one squaring and the forward line FFT of the next in one launch (one work-group per line,
+  as in gpuowl): two kernels per squaring instead of three, and the digits do not travel to memory and back. Same
+  residues as without it; if a work-group cannot get its neighbours' carries in time, the block is redone without
+  it. Not yet timed on NVIDIA cards.
 
 * Every line dfprp prints starts with the UTC time and a level (INFO, WARN, FATAL), as in Mass Prime Siever's log:
   `2026-11-25 06:18:45 UTC+0 [INFO] RES64 7490970688C5F822`.
