@@ -1,0 +1,63 @@
+# Tests the Salad worker and work server, then builds the worker image and publishes it to GitHub's container
+# registry as ghcr.io/<owner>/dfprp-salad:latest (and :<commit>). Salad pulls that image.
+name: Salad worker image
+
+on:
+  push:
+    branches: [master]
+    paths: ['dfprp.cpp', 'dfprp.cl', 'gpu_backend.h', 'logline.h', 'salad/**', '.github/workflows/salad-image.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-opencl-dev opencl-headers
+          pip install gmpy2
+          cd salad/dispatch && npm install --no-audit --no-fund
+      - name: Build dfprp for the CPU (OpenCL on PoCL; test build only)
+        run: |
+          mkdir -p /tmp/cpu && cp dfprp.cpp dfprp.cl gpu_backend.h logline.h /tmp/cpu/
+          sed -i 's/CL_DEVICE_TYPE_GPU/CL_DEVICE_TYPE_ALL/g' /tmp/cpu/gpu_backend.h
+          g++ -O2 -std=c++17 -DCL_USE_DEPRECATED_OPENCL_1_1_APIS -DCL_USE_DEPRECATED_OPENCL_1_2_APIS \
+            /tmp/cpu/dfprp.cpp -o /tmp/cpu/dfprp -lOpenCL
+      - name: Work server tests
+        run: python -m unittest salad/tests/test_api.py -v
+      - name: End-to-end tests (real dfprp, simulated preemption)
+        env:
+          DFPRP_EXE: /tmp/cpu/dfprp
+        run: python -m unittest salad/tests/test_e2e.py -v
+
+  image:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image name
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/dfprp-salad" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: salad/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:latest
+            ${{ steps.name.outputs.image }}:${{ github.sha }}

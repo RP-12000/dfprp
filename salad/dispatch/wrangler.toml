@@ -1,0 +1,15 @@
+# dfprp work server. First time (see ../README.md):
+#   npx wrangler d1 create dfprp-work            (paste the database_id below)
+#   npx wrangler d1 execute dfprp-work --remote --file schema.sql
+#   npx wrangler secret put WORKER_TOKEN
+#   npx wrangler secret put ADMIN_TOKEN
+#   npx wrangler deploy
+name = "dfprp-work"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dfprp-work"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
