@@ -48,7 +48,6 @@ DEVFN float U2F(uint u) { return __uint_as_float(u); }
 #define RINTF rintf
 #define FABSF fabsf
 #define FMAXF fmaxf
-#define LDEXPF ldexpf
 DEVFN uint atom_max(uint* p, uint v) { return atomicMax(p, v); }
 DEVFN uint atom_xchg(volatile uint* p, uint v) { return atomicExch((uint*)p, v); }
 DEVFN uint atom_or(volatile uint* p, uint v) { return atomicOr((uint*)p, v); }
@@ -82,7 +81,6 @@ typedef long CS;  // packed carry
 #define RINTF rint
 #define FABSF fabs
 #define FMAXF fmax
-#define LDEXPF ldexp
 #define atom_max atomic_max
 #define atom_xchg atomic_xchg
 #define atom_or atomic_or
@@ -209,38 +207,37 @@ DEVFN void dft8(C* x, int dir) {
 #define FFTW_RUN(a, tw, dir) { LOCAL C* a_ = (a); GLOBAL const C* tw_ = (tw); const int dir_ = (dir); WSTAGES }
 #define FFTH_RUN(a, tw, dir) { LOCAL C* a_ = (a); GLOBAL const C* tw_ = (tw); const int dir_ = (dir); HSTAGES }
 
-// ---- digit positions and weights.  B(j) = ceil(n j / L) = FH + FL + ceil((RH + RL) / L)
-// itab = [RH(NH) | RL(WS) | FH(NH) | FL(WS)]
+// ---- digit positions and weights.  B(j) = ceil(n j / L) is the bit position of digit j. For element m (digits 2m
+// and 2m+1) the host packs what the kernels need into one word, PT[h * W + w] with m = h + H w:
+//   bits 0-1, 2-3      ce of digit 2m, 2m+1: the weight is the table product times 2^ce
+//   bits 4-8, 9-13     the rotation that completes the GF(p) weight of digit 2m, 2m+1 (FP32 + M31 mode)
+//   bits 14-19, 20-25  the widths of digits 2m and 2m+1: B(2m+1) - B(2m), B(2m+2) - B(2m+1)
+//   bits 26-31         B(2m+4) - B(2m+2), the width of element m+1
 // wtab = [WH(NH) | WL(WS) | iWH(NH) | iWL(WS)], each entry (FP32 factor, bits of the GF(p) factor c^(.../L))
-DEVFN uint Bpos2(GLOBAL const uint* it, uint j, uint* ce, uint* rs) {
-    const uint jh = j / WS, jl = j % WS;
-    *rs = it[jh] + it[NH + jl];
-    *ce = *rs == 0 ? 0u : (*rs <= LL ? 1u : 2u);
-    return it[NH + WS + jh] + it[2 * NH + WS + jl] + *ce;
-}
-DEVFN uint Bpos(GLOBAL const uint* it, uint j, uint* ce) { uint rs; return Bpos2(it, j, ce, &rs); }
+#define PT_CE0(p) ((p) & 3u)
+#define PT_CE1(p) (((p) >> 2) & 3u)
+#define PT_ROT0(p) (((p) >> 4) & 31u)
+#define PT_ROT1(p) (((p) >> 9) & 31u)
+#define PT_W0(p) (((p) >> 14) & 63u)
+#define PT_W1(p) (((p) >> 20) & 63u)
+#define PT_E(p) ((p) >> 26)
 #ifdef FP64
 // wtab = [WH(NH) | WL(WS) | iWH(NH) | iWL(WS)] as doubles (the inverse weights include 1/N)
-DEVFN double wgtF(GLOBAL const df* wt, uint j, uint ce) { return ldexp(wt[j / WS] * wt[NH + j % WS], (int)ce); }
+DEVFN double wgtF(GLOBAL const df* wt, uint j, uint ce) { return wt[j / WS] * wt[NH + j % WS] * (double)(1u << ce); }
 DEVFN double iwgtF(GLOBAL const df* wt, uint j, uint ce) {
-    return ldexp(wt[NH + WS + j / WS] * wt[2 * NH + WS + j % WS], -(int)ce);
+    return wt[NH + WS + j / WS] * wt[2 * NH + WS + j % WS] * (ce == 0 ? 1.0 : ce == 1 ? 0.5 : 0.25);
 }
 #else
-// GF(p) weight 2^((ce L - rs)/L) = 2^(MU (ce L - rs) mod 31): a rotation
-DEVFN uint wrot(uint ce, uint rs) {  // ce <= 2, rs <= 2 LL: everything fits in 32 bits
-    const uint v = (ce * (LL % 31u) + 62u - rs % 31u) % 31u;
-    return (v * MU) % 31u;
-}
-DEVFN float wgtF(GLOBAL const df* wt, uint j, uint ce) { return LDEXPF(wt[j / WS].x * wt[NH + j % WS].x, (int)ce); }
+// the GF(p) weight 2^((ce L - rs)/L) is a rotation by rot = MU (ce L - rs) mod 31, which the host puts in PT
+DEVFN float wgtF(GLOBAL const df* wt, uint j, uint ce) { return wt[j / WS].x * wt[NH + j % WS].x * (float)(1u << ce); }
 DEVFN float iwgtF(GLOBAL const df* wt, uint j, uint ce) {
-    return LDEXPF(wt[NH + WS + j / WS].x * wt[2 * NH + WS + j % WS].x, -(int)ce);
+    return wt[NH + WS + j / WS].x * wt[2 * NH + WS + j % WS].x * (ce == 0 ? 1.0f : ce == 1 ? 0.5f : 0.25f);
 }
-DEVFN uint wgtM(GLOBAL const df* wt, uint j, uint ce, uint rs) {
-    return mrot(mmul(F2U(wt[j / WS].y), F2U(wt[NH + j % WS].y)), wrot(ce, rs));
+DEVFN uint wgtM(GLOBAL const df* wt, uint j, uint rot) {
+    return mrot(mmul(F2U(wt[j / WS].y), F2U(wt[NH + j % WS].y)), rot);
 }
-DEVFN uint iwgtM(GLOBAL const df* wt, uint j, uint ce, uint rs) {  // includes 1/N = 2^-LOGN
-    return mrot(mmul(F2U(wt[NH + WS + j / WS].y), F2U(wt[2 * NH + WS + j % WS].y)),
-                (62 - wrot(ce, rs) - (LOGN % 31)) % 31);
+DEVFN uint iwgtM(GLOBAL const df* wt, uint j, uint rot) {  // includes 1/N = 2^-LOGN
+    return mrot(mmul(F2U(wt[NH + WS + j / WS].y), F2U(wt[2 * NH + WS + j % WS].y)), (62 - rot - (LOGN % 31)) % 31);
 }
 DEVFN uint tomod(long d) { return d < 0 ? (uint)(d + MP) : (uint)d; }  // |d| < p
 #endif
@@ -258,24 +255,18 @@ DEVFN C twN(GLOBAL const C* twN1, GLOBAL const C* twN2, uint e) { return cmul(tw
 
 // digits (d0, d1) of complex element m -> weighted value
 #ifdef FP64
-DEVFN C weighed(GLOBAL const df* WT, GLOBAL const uint* IT, uint m, long d0, long d1) {
-    uint ce0, ce1;
-    Bpos(IT, 2 * m, &ce0);
-    Bpos(IT, 2 * m + 1, &ce1);
-    return D2((double)d0 * wgtF(WT, 2 * m, ce0), (double)d1 * wgtF(WT, 2 * m + 1, ce1));
+DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
+    return D2((double)d0 * wgtF(WT, 2 * m, PT_CE0(pt)), (double)d1 * wgtF(WT, 2 * m + 1, PT_CE1(pt)));
 }
 #else
-DEVFN C weighed(GLOBAL const df* WT, GLOBAL const uint* IT, uint m, long d0, long d1) {
-    uint ce0, ce1, rs0, rs1;
-    Bpos2(IT, 2 * m, &ce0, &rs0);
-    Bpos2(IT, 2 * m + 1, &ce1, &rs1);
-    return MKH((float)d0 * wgtF(WT, 2 * m, ce0), (float)d1 * wgtF(WT, 2 * m + 1, ce1),
-               mmul(tomod(d0), wgtM(WT, 2 * m, ce0, rs0)), mmul(tomod(d1), wgtM(WT, 2 * m + 1, ce1, rs1)));
+DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
+    return MKH((float)d0 * wgtF(WT, 2 * m, PT_CE0(pt)), (float)d1 * wgtF(WT, 2 * m + 1, PT_CE1(pt)),
+               mmul(tomod(d0), wgtM(WT, 2 * m, PT_ROT0(pt))), mmul(tomod(d1), wgtM(WT, 2 * m + 1, PT_ROT1(pt))));
 }
 #endif
 
 KERNEL fwdW(GLOBAL const DT* D, GLOBAL const CS* CY, GLOBAL const df* WT, GLOBAL C* A,
-            GLOBAL const C* twW, GLOBAL const C* twN1, GLOBAL const C* twN2, GLOBAL const uint* IT) {
+            GLOBAL const C* twW, GLOBAL const C* twN1, GLOBAL const C* twN2, GLOBAL const uint* PT) {
     LDS C s1[W];
     const uint h = group_id(), t = local_id();
     for (uint w = t; w < W; w += WG) {
@@ -287,11 +278,11 @@ KERNEL fwdW(GLOBAL const DT* D, GLOBAL const CS* CY, GLOBAL const df* WT, GLOBAL
         const long cin = cyLo(CY[(m1 % H) * W + m1 / H]) * (m == 0 ? CC : 1) +
                          cyHi(CY[(m2 % H) * W + m2 / H]) * (m < 2 ? CC : 1);
         const DT d = D[pos];
-        uint ce0, B1 = Bpos(IT, 2 * m + 1, &ce0), B0 = Bpos(IT, 2 * m, &ce0);
+        const uint pt = PT[pos];
         long c0;
-        long d0 = bal((long)d.x + cin, B1 - B0, &c0);
+        long d0 = bal((long)d.x + cin, PT_W0(pt), &c0);
         long d1 = (long)d.y + c0;
-        s1[w] = weighed(WT, IT, m, d0, d1);
+        s1[w] = weighed(WT, pt, m, d0, d1);
     }
     BARRIER();
 #define NB_ 1
@@ -409,10 +400,8 @@ DEVFN long hround(float zf, uint r, float* err) {
 #endif
 
 // inverse half for element m of value v: rounded digits (d0, d1) and the split carry; returns the round-off
-DEVFN float unweigh(GLOBAL const df* WT, GLOBAL const uint* IT, uint m, C v, int mulc, int2* dig, long* cy) {
-    uint ce0, ce1, ce2, ce4, rs0, rs1;
-    uint B0 = Bpos2(IT, 2 * m, &ce0, &rs0), B1 = Bpos2(IT, 2 * m + 1, &ce1, &rs1), B2 = Bpos(IT, 2 * m + 2, &ce2);
-    uint B4 = Bpos(IT, 2 * m + 4, &ce4);
+DEVFN float unweigh(GLOBAL const df* WT, uint pt, uint m, C v, int mulc, int2* dig, long* cy) {
+    const uint ce0 = PT_CE0(pt), ce1 = PT_CE1(pt);
     float e0, e1;
 #ifdef FP64
     const double x0 = v.x * iwgtF(WT, 2 * m, ce0), x1 = v.y * iwgtF(WT, 2 * m + 1, ce1);
@@ -421,15 +410,15 @@ DEVFN float unweigh(GLOBAL const df* WT, GLOBAL const uint* IT, uint m, C v, int
     e1 = (float)fabs(x1 - t1);
     long r0 = (long)t0, r1 = (long)t1;
 #else
-    long r0 = hround(v.x * iwgtF(WT, 2 * m, ce0), mmul(MRE(v), iwgtM(WT, 2 * m, ce0, rs0)), &e0);
-    long r1 = hround(v.y * iwgtF(WT, 2 * m + 1, ce1), mmul(MIM(v), iwgtM(WT, 2 * m + 1, ce1, rs1)), &e1);
+    long r0 = hround(v.x * iwgtF(WT, 2 * m, ce0), mmul(MRE(v), iwgtM(WT, 2 * m, PT_ROT0(pt))), &e0);
+    long r1 = hround(v.y * iwgtF(WT, 2 * m + 1, ce1), mmul(MIM(v), iwgtM(WT, 2 * m + 1, PT_ROT1(pt))), &e1);
 #endif
     long c0, c1;
-    long d0 = bal(r0 * mulc, B1 - B0, &c0);
-    long d1 = bal(r1 * mulc + c0, B2 - B1, &c1);
+    long d0 = bal(r0 * mulc, PT_W0(pt), &c0);
+    long d1 = bal(r1 * mulc + c0, PT_W1(pt), &c1);
     *dig = I2((int)d0, (int)d1);
     // split the carry: low part (one element's worth) for m+1, the rest for m+2
-    const uint e = B4 - B2;
+    const uint e = PT_E(pt);
     const long q2 = (c1 + (1L << (e - 1))) >> e;
     cy[0] = c1 - (q2 << e);
     cy[1] = q2;
@@ -437,7 +426,7 @@ DEVFN float unweigh(GLOBAL const df* WT, GLOBAL const uint* IT, uint m, C v, int
 }
 
 KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT, GLOBAL const C* twW,
-            GLOBAL const C* twN1, GLOBAL const C* twN2, const int mulc, GLOBAL uint* maxerr, GLOBAL const uint* IT) {
+            GLOBAL const C* twN1, GLOBAL const C* twN2, const int mulc, GLOBAL uint* maxerr, GLOBAL const uint* PT) {
     LDS C s1[W];
     LDS uint lerr;
     const uint h = group_id(), t = local_id();
@@ -452,7 +441,7 @@ KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT
         const uint pos = h * W + w;
         int2 dig;
         long cy[2];
-        emax = FMAXF(emax, unweigh(IWT, IT, h + H * w, s1[w], mulc, &dig, cy));
+        emax = FMAXF(emax, unweigh(IWT, PT[pos], h + H * w, s1[w], mulc, &dig, cy));
         D[pos] = MKD(dig.x, dig.y);
         CY[pos] = packCY(cy[0], cy[1]);
     }
@@ -484,7 +473,7 @@ DEVFN uint waitLine(volatile GLOBAL uint* flags, uint line, uint epoch) {
 }
 KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOBAL const C* twW,
                   GLOBAL const C* twN1, GLOBAL const C* twN2, const int mulc, GLOBAL uint* maxerr,
-                  GLOBAL const uint* IT, volatile GLOBAL uint* flags, const uint epoch) {
+                  GLOBAL const uint* PT, volatile GLOBAL uint* flags, const uint epoch) {
     LDS C s1[W];
     LDS uint lerr;
     LDS uint lok;
@@ -497,10 +486,12 @@ KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOB
     FFTW_RUN(s1, twW, -1)
 #undef NB_
     int2 dg[NE];
+    uint ptv[NE];
     float emax = 0;
     for (uint w = t, i = 0; w < W; w += WG, ++i) {
         long cy[2];
-        emax = FMAXF(emax, unweigh(WT, IT, h + H * w, s1[w], mulc, &dg[i], cy));
+        ptv[i] = PT[h * W + w];
+        emax = FMAXF(emax, unweigh(WT, ptv[i], h + H * w, s1[w], mulc, &dg[i], cy));
         if (g < H) SH[h * W + w] = packCY(cy[0], cy[1]);
     }
     if (g < H) {
@@ -528,11 +519,10 @@ KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOB
         const uint m2 = m < 2 ? m + NC - 2 : m - 2;
         const long cin = cyLo(SH[(m1 % H) * W + m1 / H]) * (m == 0 ? CC : 1) +
                          cyHi(SH[(m2 % H) * W + m2 / H]) * (m < 2 ? CC : 1);
-        uint ce0, B1 = Bpos(IT, 2 * m + 1, &ce0), B0 = Bpos(IT, 2 * m, &ce0);
         long c0;
-        long d0 = bal((long)dg[i].x + cin, B1 - B0, &c0);
+        long d0 = bal((long)dg[i].x + cin, PT_W0(ptv[i]), &c0);
         long d1 = (long)dg[i].y + c0;
-        s1[w] = weighed(WT, IT, m, d0, d1);
+        s1[w] = weighed(WT, ptv[i], m, d0, d1);
     }
     BARRIER();
 #define NB_ 1

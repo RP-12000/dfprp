@@ -536,7 +536,33 @@ int main(int argc, char** argv) {
     GpuBuf bTwW = mk(16 * W, twW.data()), bTwH = mk(16 * H, twH.data());
     GpuBuf bTwN1 = mk(16 * W, twN1.data()), bTwN2 = mk(16 * H, twN2.data());
     GpuBuf bWT = mk(4 * WTAB.size(), WTAB.data()), bIWT = bWT;
-    GpuBuf bIT = mk(4 * ITAB.size(), ITAB.data());
+    // Per element (position h W + w, element m = h + H w): digit widths, weight exponents and GF(p) weight rotations
+    // packed in one word (layout in dfprp.cl), from the same tables and rules the weights are built with, so that
+    // the kernels do no position arithmetic.
+    std::vector<uint32_t> PTAB(NC);
+    {
+        auto bpos = [&](uint64_t j, uint32_t& ce, uint32_t& rs) {
+            const uint64_t jh = j / WSn, jl = j % WSn;
+            rs = ITAB[jh] + ITAB[NH + jl];
+            ce = rs == 0 ? 0u : (rs <= L ? 1u : 2u);
+            return ITAB[NH + WSn + jh] + ITAB[2 * NH + WSn + jl] + ce;
+        };
+        auto wrot = [&](uint32_t ce, uint32_t rs) {  // the GF(p) weight 2^((ce L - rs)/L) as a rotation
+            return fp64 ? 0u : ((ce * (uint32_t)(L % 31) + 62u - rs % 31u) % 31u * MUc) % 31u;
+        };
+        for (uint32_t h = 0; h < H; ++h)
+            for (uint32_t w = 0; w < W; ++w) {
+                const uint64_t m = h + (uint64_t)H * w;
+                uint32_t ce0, ce1, ce2, ce4, rs0, rs1, rs2, rs4;
+                const uint32_t B0 = bpos(2 * m, ce0, rs0), B1 = bpos(2 * m + 1, ce1, rs1);
+                const uint32_t B2 = bpos(2 * m + 2, ce2, rs2), B4 = bpos(2 * m + 4, ce4, rs4);
+                const uint32_t w0 = B1 - B0, w1 = B2 - B1, e = B4 - B2;
+                if (w0 > 63 || w1 > 63 || e > 63 || e == 0) { logFatal("digit widths out of range"); return 1; }
+                PTAB[(size_t)h * W + w] =
+                    ce0 | ce1 << 2 | wrot(ce0, rs0) << 4 | wrot(ce1, rs1) << 9 | w0 << 14 | w1 << 20 | e << 26;
+            }
+    }
+    GpuBuf bIT = mk(4 * PTAB.size(), PTAB.data());
     GpuBuf bA = mk(16 * NC, nullptr), bA2 = mk(16 * NC, nullptr);
     uint32_t zero = 0;
     GpuBuf bErr = mk(4, &zero);
