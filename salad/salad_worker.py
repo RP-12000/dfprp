@@ -18,7 +18,12 @@
 #   WORK_DIR       default /work
 #   SELFTEST       full (default) | quick | off
 #   DFPRP_BENCH    1 = before working, time n=4100021 (plain, --fused, --fp64 on full-rate FP64 GPUs) and report it
+#   BENCH_N        the exponent DFPRP_BENCH times (default 4100021)
 #   DFPRP_TUNE     1 = before working, run tools/tune.sh (about 6 minutes on a V100) and report its whole output
+#   GPU_SLOTS      auto (default) | 1..8: tests run at once on the GPU. auto = 3 on full-rate FP64 GPUs when NVIDIA MPS
+#                  works (V100 measured 12-02: 1.31x the n per hour with 2, 1.35x with 3, 4 no better), else 1. More
+#                  than 1 needs MPS (without it 2 tests at once were slower than 1); no MPS or a failed check: 1 slot.
+#   GPU_MPS        auto (default) | off: off = never start MPS (GPU_SLOTS > 1 then runs without it; tests only)
 #   EXTRA_ARGS     extra dfprp options (tests only, e.g. "-B 30")
 import base64
 import gzip
@@ -28,6 +33,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -39,7 +45,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = '1.0'
+VERSION = '1.1'
 PROG = 'dfprp'
 STOP = threading.Event()          # SIGTERM / SIGINT: stop the test, keep its checkpoint, give the lease back
 # upload part size in base64 characters (the server takes at most 1,000,000), a multiple of 4
@@ -207,7 +213,7 @@ def bench(d, work, info):
     runs = [[], [], ['--fused'], ['--fused']] + ([['--fp64']] if info.get('fp64_fast') else [])
     lines = [f'device: {info.get("device")}']
     for k, extra in enumerate(runs):
-        code, log = d.run([4100021, 25, '-iters', 20000, '-report', 20000] + extra, bdir, timeout=900,
+        code, log = d.run([int(env('BENCH_N', 4100021)), 25, '-iters', 20000, '-report', 20000] + extra, bdir, timeout=900,
                           logname=f'bench{k}.log')
         keep = [l.split('] ', 1)[-1] for l in log.splitlines() if re.search(r'options:|done |RES64 ', l)]
         lines.append(f'--- {" ".join(extra) or "default"} (exit {code})')
@@ -252,6 +258,95 @@ def chunks(text, size):
     return out
 
 
+# ---------------------------------------------------------------- NVIDIA MPS (several tests on one GPU)
+
+class Mps:
+    """the MPS control daemon for this container: lets several dfprp processes share the GPU at the same time"""
+
+    def __init__(self, d, work):
+        self.d = d
+        self.exe = env('MPS_CONTROL') or shutil.which('nvidia-cuda-mps-control')
+        self.pipe = os.path.join(work, 'mps', 'pipe')
+        self.logdir = os.path.join(work, 'mps', 'log')
+        self.running = False
+
+    def start(self):
+        """(ok, why)"""
+        if not self.exe:
+            return False, 'nvidia-cuda-mps-control not found'
+        if self.d.env.get('DFPRP_BACKEND') == 'opencl':
+            return False, 'OpenCL backend (MPS is CUDA only)'
+        os.makedirs(self.pipe, exist_ok=True)
+        os.makedirs(self.logdir, exist_ok=True)
+        e = {**self.d.env, 'CUDA_MPS_PIPE_DIRECTORY': self.pipe, 'CUDA_MPS_LOG_DIRECTORY': self.logdir}
+        try:
+            r = subprocess.run([self.exe, '-d'], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            return False, f'cannot start the MPS daemon: {ex}'
+        if r.returncode != 0:
+            return False, f'MPS daemon exit {r.returncode}: {r.stdout.decode(errors="replace").strip()[:200]}'
+        self.d.env.update(CUDA_MPS_PIPE_DIRECTORY=self.pipe, CUDA_MPS_LOG_DIRECTORY=self.logdir)
+        self.running = True
+        return True, 'MPS daemon started'
+
+    def stop(self):
+        if not self.running:
+            return
+        try:
+            subprocess.run([self.exe], input=b'quit\n', env=self.d.env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self.running = False
+        for k in ('CUDA_MPS_PIPE_DIRECTORY', 'CUDA_MPS_LOG_DIRECTORY'):
+            self.d.env.pop(k, None)
+
+
+def concurrent_check(d, work, k):
+    """the self-test exponent k times at once (under MPS); returns (ok, text)"""
+    n, want = SELFTEST_N
+    out = [None] * k
+
+    def one(i):
+        out[i] = d.run([n, 25, '-fresh', '-B', '30'] + d.extra, os.path.join(work, f'mpscheck{i}'), timeout=600,
+                       logname='n20011.log')
+    th = [threading.Thread(target=one, args=(i,)) for i in range(k)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    got = [parse(log)[0] if log else None for code, log in out]
+    ok = all(g == want for g in got)
+    return ok, f'{k} at once: RES64 ' + ', '.join(str(g) for g in got) + (' OK' if ok else f' (expected {want})')
+
+
+def setup_slots(d, work, info):
+    """(slots, Mps or None, text for the log)"""
+    want = (env('GPU_SLOTS', 'auto') or 'auto').strip().lower()
+    if want == 'auto':
+        k = 3 if info.get('fp64_fast') else 1
+        why = 'auto: full-rate FP64 GPU' if k > 1 else 'auto: 1 (not a full-rate FP64 GPU)'
+    else:
+        try:
+            k = max(1, min(8, int(want)))
+        except ValueError:
+            k, want = 1, '1'
+        why = f'GPU_SLOTS={k}'
+    if k == 1:
+        return 1, None, why
+    if (env('GPU_MPS', 'auto') or 'auto').strip().lower() == 'off':
+        return k, None, f'{why}; MPS off, {k} slots without it'
+    mps = Mps(d, work)
+    ok, msg = mps.start()
+    if not ok:
+        return 1, None, f'{why}; {msg}; 1 slot'
+    ok, text = concurrent_check(d, os.path.join(work, 'selftest'), k)
+    if not ok:
+        mps.stop()
+        return 1, None, f'{why}; {msg}; check under MPS failed ({text}); MPS stopped, 1 slot'
+    return k, mps, f'{why}; {msg}; {text}; {k} slots'
+
+
 # ---------------------------------------------------------------- Salad
 
 def salad_reallocate(reason):
@@ -273,13 +368,14 @@ def salad_reallocate(reason):
 # ---------------------------------------------------------------- one exponent
 
 class Job:
-    def __init__(self, w, lease):
+    def __init__(self, w, lease, slot=0):
         self.w, self.api = w, w.api
+        self.slot = slot
         self.n, self.c, self.lease = lease['n'], lease['c'], lease['lease']
         self.hb = max(3, int(lease.get('heartbeat_seconds') or 60))
         self.args = [a for a in lease.get('args') or [] if ARG_RE.match(a)]
         self.ck = lease.get('ckpt')
-        self.dir = os.path.join(w.work, 'job')
+        self.dir = os.path.join(w.work, 'job' if slot == 0 else f'job{slot}')
         self.ckfile = os.path.join(self.dir, f'{PROG}_{self.n}_{self.c}.ckpt')
         self.logname = f'{PROG}_{self.n}.log'
         self.uploaded_iter = int(self.ck['iter']) if self.ck else 0
@@ -340,7 +436,7 @@ class Job:
                 bad = f'gzip: {e}'
         if bad:
             say(f'n={self.n}: the stored checkpoint is damaged ({bad}); the server drops it', 'WARN')
-            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.w.who,
+            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.w.slot_who(self.slot),
                                                 'reason': f'damaged checkpoint: {bad}', 'bad_ckpt': True})
             return None
         return blob
@@ -405,7 +501,7 @@ class Job:
         last_hb = time.time()
         last_ck = None
         while p.poll() is None:
-            if STOP.wait(2):
+            if STOP.wait(2) or self.w.halt.is_set():
                 break
             try:
                 st = os.stat(self.ckfile)
@@ -427,7 +523,7 @@ class Job:
                     pass   # keep computing; the server may be back before the lease runs out
             if self.lost.is_set():
                 break
-        if p.poll() is None:   # SIGTERM or lease lost
+        if p.poll() is None:   # SIGTERM, lease lost, or another slot found this GPU bad
             p.terminate()
             try:
                 p.wait(10)
@@ -459,9 +555,11 @@ class Job:
                 os.remove(self.ckfile)   # do not resume a run that failed from the same local file
             except OSError:
                 pass
-            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.w.who, 'bad_ckpt': bad_ck,
+            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.w.slot_who(self.slot), 'bad_ckpt': bad_ck,
                                                 'reason': f'exit {p.returncode}: {tail[-2500:]}'})
             return 'failed'
+        if 'carryFused: a work-group waited too long' in log:   # redone without --fused: right, ~3% slower
+            self.w.report('note', f'carryFused fallback (slots {self.w.slots})', self.n)
         self.w.submit(self.result(log, res64, res2048, verdict, ms, secs), self.lease)
         for f in os.listdir(self.dir):
             os.remove(os.path.join(self.dir, f))
@@ -484,6 +582,8 @@ class Job:
              'seconds': round(secs, 1), 'ms_per_iter': ms,
              'timestamp': time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime()),
              'user': name + (' - ' + info['uuid'] if info['uuid'] else '')}
+        if self.w.slots > 1:
+            d['gpu_slots'] = self.w.slots   # tests running at once on this GPU (ms_per_iter is per test)
         say(f'n={self.n} {"PRP!" if d["status"] == "P" else "composite"} RES64 {res64} ({secs / 60:.1f} min here)')
         return d
 
@@ -502,6 +602,24 @@ class Worker:
         self.who = self.name
         self.pending = os.path.join(self.work, 'pending')
         os.makedirs(self.pending, exist_ok=True)
+        self.slots = 1
+        self.halt = threading.Event()     # a slot found this GPU bad: every slot stops
+        self.bad = None
+        self.lock = threading.Lock()      # pending results and the failure list are shared by the slots
+        self.failed = []                  # exponents that failed on this GPU since the last success
+
+    def slot_who(self, slot):
+        # near the front: the server keeps the first 200 characters of a worker name
+        return self.who if self.slots == 1 else self.who.replace(' | ', f' | slot {slot} | ', 1)
+
+    def nap(self, seconds):
+        """sleeps, but wakes up on SIGTERM or when another slot stopped the worker; True if it slept it all"""
+        end = time.time() + max(0.0, seconds)
+        while time.time() < end:
+            if STOP.is_set() or self.halt.is_set():
+                return False
+            self.halt.wait(min(1.0, end - time.time()))
+        return not (STOP.is_set() or self.halt.is_set())
 
     def submit(self, result, lease):
         """keeps the result on disk until the server has it (a restart on the same node sends it then)"""
@@ -512,6 +630,10 @@ class Worker:
         self.flush_pending()
 
     def flush_pending(self):
+        with self.lock:
+            return self._flush_pending()
+
+    def _flush_pending(self):
         for f in sorted(os.listdir(self.pending)):
             if not f.endswith('.json'):
                 continue
@@ -542,6 +664,45 @@ class Worker:
                           tries=5, timeout=30)
         except ConnectionError:
             pass
+
+    def slot_loop(self, slot):
+        who = self.slot_who(slot)
+        while not (STOP.is_set() or self.halt.is_set()):
+            self.flush_pending()
+            try:
+                st, lease = self.api.call('POST', '/api/lease', {'worker': who})
+            except ConnectionError:
+                break
+            if self.halt.is_set():   # got one just as another slot stopped the worker: hand it back
+                if lease.get('ok') and lease.get('lease'):
+                    try:
+                        self.api.call('POST', '/api/release', {'n': lease['n'], 'c': lease['c'],
+                                                               'lease': lease['lease']}, tries=2, timeout=10)
+                    except ConnectionError:
+                        pass
+                break
+            if not lease.get('ok') or 'wait' in lease:
+                why = lease.get('reason') or lease.get('error')
+                say(f'[slot {slot}] no exponent for now ({why}); asking again in {lease.get("wait", 60)} s')
+                self.nap(lease.get('wait', 60) * (0.8 + 0.4 * random.random()))
+                continue
+            say(f'[slot {slot}] got n={lease["n"]}'
+                + (f' (checkpoint at iteration {lease["ckpt"]["iter"]})' if lease.get('ckpt') else ''))
+            try:
+                outcome = Job(self, lease, slot).run()
+            except ConnectionError:
+                break
+            with self.lock:
+                if outcome == 'failed':
+                    self.failed.append(lease['n'])
+                    # one exponent failing again and again is that exponent's problem (the server parks it after 3
+                    # failures); failures on different exponents mean this GPU is bad
+                    if len(self.failed) >= 3 and len(set(self.failed)) >= 2 and not self.bad:
+                        self.bad = f'dfprp failed {len(self.failed)} times in a row on this GPU ' \
+                                   f'(n = {sorted(set(self.failed))})'
+                        self.halt.set()
+                elif outcome == 'done':
+                    self.failed = []
 
     def bad_node(self, why):
         say(f'this GPU is not usable: {why}', 'ERROR')
@@ -579,31 +740,22 @@ class Worker:
             parts = chunks(text, 3800)   # the server keeps at most 4000 characters per report
             for k, part in enumerate(parts):
                 self.report('bench', f'tune part {k + 1}/{len(parts)}\n{part}')
-        failed = []   # exponents that failed here since the last success
-        while not STOP.is_set():
-            self.flush_pending()
-            try:
-                st, lease = self.api.call('POST', '/api/lease', {'worker': self.who})
-            except ConnectionError:
-                break
-            if not lease.get('ok') or 'wait' in lease:
-                why = lease.get('reason') or lease.get('error')
-                say(f'no exponent for now ({why}); asking again in {lease.get("wait", 60)} s')
-                sleep(lease.get('wait', 60) * (0.8 + 0.4 * random.random()))
-                continue
-            say(f'got n={lease["n"]}' + (f' (checkpoint at iteration {lease["ckpt"]["iter"]})' if lease.get('ckpt') else ''))
-            try:
-                outcome = Job(self, lease).run()
-            except ConnectionError:
-                break
-            if outcome == 'failed':
-                failed.append(lease['n'])
-                # one exponent failing again and again is that exponent's problem (the server parks it after 3
-                # failures); failures on different exponents mean this GPU is bad
-                if len(failed) >= 3 and len(set(failed)) >= 2:
-                    self.bad_node(f'dfprp failed {len(failed)} times in a row on this GPU (n = {sorted(set(failed))})')
-            elif outcome == 'done':
-                failed = []
+        self.slots, mps, text = setup_slots(self.d, self.work, info)
+        say(f'GPU slots: {text}')
+        self.report('note', f'GPU slots: {text}')
+        threads = [threading.Thread(target=self.slot_loop, args=(k,), name=f'slot{k}', daemon=True)
+                   for k in range(self.slots)]
+        for t in threads:
+            t.start()
+            if self.slots > 1:
+                self.nap(5)   # stagger the leases a little
+        for t in threads:
+            while t.is_alive():
+                t.join(1)
+        if mps:
+            mps.stop()
+        if self.bad:
+            self.bad_node(self.bad)
         self.flush_pending()
         say('stopped')
 

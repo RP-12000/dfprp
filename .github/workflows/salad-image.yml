@@ -35,8 +35,8 @@ jobs:
             /tmp/cpu/dfprp.cpp -o /tmp/cpu/dfprp -lOpenCL
       - name: Work server tests
         run: python -m unittest salad/tests/test_api.py -v
-      - name: DFPRP_TUNE helpers
-        run: python -m unittest salad/tests/test_tune.py -v
+      - name: DFPRP_TUNE helpers and GPU slots (MPS)
+        run: python -m unittest salad/tests/test_tune.py salad/tests/test_slots.py -v
       - name: End-to-end tests (real dfprp, simulated preemption)
         env:
           DFPRP_EXE: /tmp/cpu/dfprp

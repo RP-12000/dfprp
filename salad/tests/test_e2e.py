@@ -7,10 +7,11 @@
 # gpu_backend.h (test build only). Scenarios: normal runs with several workers; a GPU that fails the self-test; an
 # exponent that always fails; a node killed without notice (another node continues from the uploaded checkpoint);
 # SIGTERM (checkpoint uploaded, exponent handed back at once); a damaged checkpoint on the server; a restart on the
-# same node; the server down while a result is due.
+# same node; the server down while a result is due; 3 tests at once on one GPU under (a stand-in for) NVIDIA MPS.
 import json
 import multiprocessing
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ EXE = os.environ.get('DFPRP_EXE', '')
 LONG = [80021, 80039, 80051, 80071]          # about a minute each on a CPU; checkpoints every 10,000 iterations
 SHORT = [30011, 30013, 40009, 50021, 60013, 30047]
 FAIL_N = 30029                               # the wrapper makes dfprp fail on this one
+SLOT_N = [30059, 30071, 30089, 40013, 40031, 50023]   # for the worker with 3 GPU slots
 
 
 def ref64(n):
@@ -51,7 +53,7 @@ class EndToEnd(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix='dfprp-e2e-')
         cls.pool = multiprocessing.Pool(2)
-        cls.refs = cls.pool.map_async(ref64, LONG + SHORT)
+        cls.refs = cls.pool.map_async(ref64, LONG + SHORT + SLOT_N)
         cls.srv = Server()
         cls.procs = []
         # wrapper: the real dfprp, except that n = FAIL_N always fails
@@ -220,6 +222,44 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(d.work, 'pending')), [])
         self.stop(d2)
 
+    def test_6b_three_slots_under_mps(self):
+        calls = os.path.join(self.tmp, 'mps-calls')
+        fake = os.path.join(self.tmp, 'fake-mps-control')
+        with open(fake, 'w') as f:
+            f.write(f'#!/bin/sh\nif [ "$1" = "-d" ]; then echo start >> {calls}; exit 0; fi\nread c; echo "$c" >> {calls}\n')
+        os.chmod(fake, 0o755)
+        self.add(*SLOT_N)
+        w = self.worker('slots', GPU_SLOTS='3', MPS_CONTROL=fake)
+        wait(lambda: 'GPU slots:' in self.log(w), 300, 'the slot set-up')
+        log = self.log(w)
+        self.assertIn('MPS daemon started; 3 at once: RES64 D6077DAFC085AB4C, D6077DAFC085AB4C, D6077DAFC085AB4C OK; '
+                      '3 slots', log)
+        wait(lambda: all(self.done(n) for n in SLOT_N), 900, 'the slot exponents')
+        log = self.log(w)
+        for k in range(3):
+            self.assertIn(f'[slot {k}] got n=', log)
+        # three exponents at the same time at some point
+        running, most = set(), 0
+        for line in log.splitlines():
+            m = re.search(r'\] got n=(\d+)', line)
+            if m:
+                running.add(m.group(1))
+            m = re.search(r'n=(\d+) composite RES64', line)
+            if m:
+                running.discard(m.group(1))
+            most = max(most, len(running))
+        self.assertEqual(most, 3)
+        leased_by = {self.exp(n)['worker'] for n in SLOT_N}
+        self.assertEqual({re.search(r' \| (slot \d) \| ', w).group(1) for w in leased_by}, {'slot 0', 'slot 1', 'slot 2'})
+        st, body, h = self.srv.admin('GET', '/admin/results', raw=True)
+        rows = [json.loads(x) for x in body.decode().splitlines()]
+        self.assertTrue(all(r.get('gpu_slots') == 3 for r in rows if r['n'] in SLOT_N))
+        self.assertTrue(all('gpu_slots' not in r for r in rows if r['n'] not in SLOT_N))
+        s = self.srv.admin('GET', '/admin/status')[1]
+        self.assertTrue(any(g['gpu'].endswith(' x3') for g in s['gpus']), s['gpus'])
+        self.assertEqual(self.stop(w), 0)
+        self.assertEqual(open(calls).read().split(), ['start', 'quit'])
+
     def test_7_all_residues_right(self):
         refs = dict(self.refs.get(1800))
         st, body, h = self.srv.admin('GET', '/admin/results', raw=True)
@@ -227,7 +267,7 @@ class EndToEnd(unittest.TestCase):
         by = {}
         for r in rows:
             by.setdefault(r['n'], []).append(r)
-        self.assertEqual(sorted(by), sorted(LONG + SHORT))
+        self.assertEqual(sorted(by), sorted(LONG + SHORT + SLOT_N))
         for n, rs in by.items():
             for r in rs:
                 self.assertEqual(r['res64'], refs[n], f'n={n}')

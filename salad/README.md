@@ -64,6 +64,12 @@ Stop the container group when the queue is empty: idle containers are billed too
 `DFPRP_TUNE=1` runs `tools/tune.sh` once before taking work (about 6 minutes on a V100) and sends its whole output
 to the server as `bench` events ("tune part i/k"); read them with `admin.py events`. The worker then works as usual.
 
+Several tests on one GPU: on a full-rate FP64 GPU (V100, A100, ...) the worker starts NVIDIA MPS inside the container,
+checks the self-test exponent 3 times at once under it, and then runs 3 tests at the same time (a V100 does about 1.35x
+the exponents per hour that way; without MPS several tests at once are slower). Other GPUs, no MPS, or a failed check:
+1 test. `GPU_SLOTS=1..8` sets the number. Results then carry `gpu_slots`, and `admin.py status` shows such a GPU as
+"<model> x3" with the minutes per exponent of the whole GPU. Each slot works in WORK_DIR/job, job1, job2.
+
 ## Testing
 
 ```

@@ -447,11 +447,16 @@ async function status(env) {
   const by = {};
   for (const r of counts.results) by[r.state] = r.k;
   const next = await env.DB.prepare(`SELECT MIN(n) AS n FROM exps WHERE state = 'todo'`).first();
-  // minutes per exponent by GPU model, from dfprp's own ms/iter (a resumed test's wall time covers only its last part)
+  // minutes per exponent by GPU model, from dfprp's own ms/iter (a resumed test's wall time covers only its last part);
+  // with several tests at once on one GPU (gpu_slots) each test's ms/iter is divided by that number: the GPU's rate
   const gpus = await env.DB.prepare(
-    `SELECT COALESCE(json_extract(line, '$.gpu_name'), '?') AS gpu, COUNT(*) AS tests,
-       ROUND(AVG(json_extract(line, '$.ms_per_iter') * n / 60000.0), 2) AS minutes_per_n,
-       ROUND(AVG(json_extract(line, '$.ms_per_iter') * 4100000 / 60000.0), 2) AS minutes_at_4_1M,
+    `SELECT COALESCE(json_extract(line, '$.gpu_name'), '?')
+         || CASE WHEN COALESCE(json_extract(line, '$.gpu_slots'), 1) > 1
+                 THEN ' x' || json_extract(line, '$.gpu_slots') ELSE '' END AS gpu, COUNT(*) AS tests,
+       ROUND(AVG(json_extract(line, '$.ms_per_iter') / COALESCE(json_extract(line, '$.gpu_slots'), 1) * n / 60000.0), 2)
+         AS minutes_per_n,
+       ROUND(AVG(json_extract(line, '$.ms_per_iter') / COALESCE(json_extract(line, '$.gpu_slots'), 1) * 4100000 / 60000.0), 2)
+         AS minutes_at_4_1M,
        SUM(json_extract(line, '$.errors.gerbicz')) AS gerbicz_errors
      FROM results GROUP BY gpu ORDER BY tests DESC`).all();
   return json({
