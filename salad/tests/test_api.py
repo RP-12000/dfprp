@@ -42,8 +42,8 @@ class Api(unittest.TestCase):
         self.assertEqual(st, 200, r)
         self.assertEqual(r['added'], len(set(exps)))
 
-    def lease(self, who='w'):
-        st, r, _ = SRV.api('POST', '/api/lease', {'worker': who})
+    def lease(self, who='w', kind=None):
+        st, r, _ = SRV.api('POST', '/api/lease', {'worker': who, **({'kind': kind} if kind else {})})
         self.assertEqual(st, 200, r)
         return r
 
@@ -313,6 +313,89 @@ class Api(unittest.TestCase):
         self.assertEqual(st, 200)
         st, r, _ = SRV.api('POST', '/api/report', {'worker': 'x', 'kind': 'DROP TABLE', 'detail': ''})
         self.assertEqual(st, 400)
+
+    # ------------------------------------------------------------------ CPU (Prime95) workers
+
+    def test_cpu_largest_gpu_smallest(self):
+        self.reset([4300001, 4300003, 4300007, 4300009])
+        c = self.lease('C', 'cpu')
+        self.assertEqual((c['n'], c['kind'], c['args']), (4300009, 'cpu', []))
+        self.assertGreaterEqual(c['lease_seconds'], 1800)
+        self.assertEqual(c['heartbeat_seconds'], 300)
+        g = self.lease('G')
+        self.assertEqual((g['n'], g['kind']), (4300001, 'gpu'))
+        self.assertEqual(g['heartbeat_seconds'], 60)
+        st, r, _ = SRV.admin('GET', '/admin/status')
+        kinds = {l['n']: l['kind'] for l in r['leased']}
+        self.assertEqual(kinds, {4300009: 'cpu', 4300001: 'gpu'})
+
+    def test_cpu_checkpoint_stays_with_cpu_workers(self):
+        self.reset([4300011, 4300013])
+        c = self.lease('C', 'cpu')
+        self.assertEqual(c['n'], 4300013)
+        st, r = self.upload(c, os.urandom(50000), it=1200000)
+        self.assertEqual(st, 200, r)
+        SRV.api('POST', '/api/release', {'n': c['n'], 'c': 25, 'lease': c['lease']})
+        # a GPU takes the untouched n first, not the one with a Prime95 checkpoint
+        g = self.lease('G')
+        self.assertEqual(g['n'], 4300011)
+        # the next CPU worker gets the given-back test with its checkpoint
+        c2 = self.lease('C2', 'cpu')
+        self.assertEqual(c2['n'], 4300013)
+        self.assertEqual((c2['ckpt']['iter'], c2['ckpt']['kind']), (1200000, 'cpu'))
+        # and a GPU checkpoint is never handed to a CPU worker
+        st, r = self.upload(g, fake_ckpt(4300011, 25, 1000000, 1000))
+        self.assertEqual(st, 200, r)
+        SRV.api('POST', '/api/release', {'n': g['n'], 'c': 25, 'lease': g['lease']})
+        self.assertEqual(self.lease('C3', 'cpu').get('reason'), 'no work')
+        g2 = self.lease('G2')
+        self.assertEqual((g2['n'], g2['ckpt']['kind']), (4300011, 'gpu'))
+
+    def test_gpu_takes_over_a_running_cpu_test_at_the_end(self):
+        self.reset([4300021, 4300023])
+        a = self.lease('C1', 'cpu')
+        b = self.lease('C2', 'cpu')
+        st, r = self.upload(a, os.urandom(20000), it=3000000)   # far along
+        st, r = self.upload(b, os.urandom(20000), it=100000)    # just started
+        SRV.api('POST', '/api/heartbeat', {'n': a['n'], 'c': 25, 'lease': a['lease'], 'iter': 3000000})
+        SRV.api('POST', '/api/heartbeat', {'n': b['n'], 'c': 25, 'lease': b['lease'], 'iter': 100000})
+        g = self.lease('G')
+        self.assertEqual(g['n'], b['n'])                    # the least far along
+        self.assertIsNone(g['ckpt'])                        # starts afresh: dfprp cannot read Prime95 files
+        st, r, _ = SRV.api('POST', '/api/heartbeat', {'n': b['n'], 'c': 25, 'lease': b['lease'], 'iter': 110000})
+        self.assertTrue(r['lost'])                          # the CPU worker drops it
+        # the GPU's own checkpoints are accepted although the CPU's iteration count was higher
+        st, r = self.upload(g, fake_ckpt(b['n'], 25, 50000, 1000))
+        self.assertEqual(st, 200, r)
+        ev = SRV.admin('GET', '/admin/events')[1]['events']
+        self.assertTrue(any(e['kind'] == 'takeover' and 'GPU took over' in (e['detail'] or '') for e in ev))
+        # a CPU test at >= 95% is left alone; the switch turns taking over off
+        SRV.sql(f"UPDATE exps SET iter = 4200000 WHERE n = {a['n']}")
+        self.assertEqual(self.lease('G2').get('reason'), 'no work')
+        SRV.sql(f"UPDATE exps SET iter = 10 WHERE n = {a['n']}")
+        SRV.admin('POST', '/admin/settings', {'gpu_takes_cpu': False})
+        self.assertEqual(self.lease('G3').get('reason'), 'no work')
+        SRV.admin('POST', '/admin/settings', {'gpu_takes_cpu': True})
+        self.assertEqual(self.lease('G4')['n'], a['n'])
+
+    def test_cpu_lease_ran_out(self):
+        self.reset([4300031, 4300033])
+        SRV.admin('POST', '/admin/settings', {'cpu_lease_seconds': 60})
+        c = self.lease('C', 'cpu')
+        st, r = self.upload(c, os.urandom(20000), it=700000)
+        SRV.sql(f"UPDATE exps SET lease_until = 1 WHERE n = {c['n']}")   # its machine vanished
+        c2 = self.lease('C2', 'cpu')                         # another CPU continues from the checkpoint
+        self.assertEqual((c2['n'], c2['ckpt']['iter']), (c['n'], 700000))
+        SRV.sql(f"UPDATE exps SET lease_until = 1 WHERE n = {c['n']}")
+        g = self.lease('G')                                  # a GPU first takes the n nobody started
+        self.assertEqual(g['n'], 4300031)
+        g2 = self.lease('G2')                                # then the abandoned CPU test, afresh
+        self.assertEqual((g2['n'], g2['ckpt']), (c['n'], None))
+        st, r, _ = SRV.api('POST', '/api/result', {'n': c['n'], 'c': 25, 'lease': g2['lease'], 'worker': 'G2',
+                                                   'result': result_line(c['n'])})
+        self.assertEqual(st, 200, r)
+        rows = SRV.sql(f"SELECT state, typeof(ck_kind) AS k FROM exps WHERE n = {c['n']}")
+        self.assertEqual((rows[0]['state'], rows[0]['k']), ('done', 'null'))
 
 
 if __name__ == '__main__':

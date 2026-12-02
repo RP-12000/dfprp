@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS exps (
   ck_iter     INTEGER NOT NULL DEFAULT 0,
   fails       INTEGER NOT NULL DEFAULT 0,
   leases      INTEGER NOT NULL DEFAULT 0,
+  kind        TEXT,                              -- gpu | cpu: who holds / last held the lease (NULL = gpu)
+  prev_kind   TEXT,
+  ck_kind     TEXT,                              -- gpu (dfprp) | cpu (Prime95) checkpoint; they do not mix
   added_at    INTEGER,
   done_at     INTEGER,
   PRIMARY KEY (n, c)
