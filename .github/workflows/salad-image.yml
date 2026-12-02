@@ -39,20 +39,6 @@ jobs:
         env:
           DFPRP_EXE: /tmp/cpu/dfprp
         run: python -m unittest salad/tests/test_e2e.py -v
-      - name: CPU slot tests (stand-in mprime)
-        env:
-          DFPRP_EXE: /tmp/cpu/dfprp
-        run: python -m unittest salad/tests/test_cpu.py -v
-      - name: CPU slot test with the real mprime (official download, SHA-256 checked)
-        env:
-          DFPRP_EXE: /tmp/cpu/dfprp
-        run: |
-          mkdir -p /tmp/mprime && cd /tmp/mprime
-          curl -fsSL -o p95.tar.gz https://download.mersenne.ca/gimps/v30/30.19/p95v3019b20.linux64.tar.gz
-          echo '4ce2377e03deb4cf189523136e26401ba08f67857a128e420dd030d00cdca601  p95.tar.gz' | sha256sum -c -
-          tar -xzf p95.tar.gz mprime
-          cd "$GITHUB_WORKSPACE"
-          MPRIME_EXE=/tmp/mprime/mprime python -m unittest salad.tests.test_cpu.CpuSlots.test_1_gpu_and_cpu_share_the_queue -v
 
   image:
     needs: test

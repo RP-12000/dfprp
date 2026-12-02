@@ -28,36 +28,6 @@ disappear at any moment without notice, so the work is organised around that:
 * Results are the same lines as the Kaggle runner's `results.json.txt` (`user` = "NAME - GPU UUID"), plus
   `gpu_name` and `errors.gerbicz`.
 
-## Vast.ai, and Prime95 on the spare CPU cores
-
-The same image runs on Vast.ai (template: this image, Docker ENTRYPOINT launch mode, environment variables
-`DISPATCH_URL`, `WORKER_TOKEN`, `DFPRP_NAME`; about 8 GB disk). Off Salad the worker **exits after 30 minutes with no
-work** (`IDLE_EXIT_MINUTES`) and **at once when the GPU fails its self-test**, so a rented machine stops costing GPU
-time; destroy the instance afterwards (a stopped one still pays for its disk).
-
-**CPU slots.** Rented GPU machines come with idle CPU cores. With `CPU_WORKERS=auto` (the default) the worker runs
-Prime95 (mprime) on half the container's vCPUs less one (none if that is under 2), one exponent per slot, at nice 19
-so the GPU's feeder thread is never starved:
-
-* mprime is **downloaded when the container starts**, from GIMPS, and used only if its SHA-256 equals the one
-  mersenne.org publishes (`p95v3019b20.linux64.tar.gz`, `4ce2377e…cdca601`); it is not part of the image.
-* Before taking work, mprime must reproduce dfprp's self-test residue (2^20011−25, RES64 `D6077DAFC085AB4C`, PRP-3,
-  residue type 1); otherwise the CPU slots stay off and the GPU carries on alone.
-* The server hands CPU slots the **largest** waiting n and GPUs the smallest. Prime95 save files (`p_<n>_<c>`) are
-  uploaded every 15 minutes and on SIGTERM; another CPU slot (on any machine) continues from them. A GPU never gets a
-  Prime95 file: when the GPU has nothing else left it **takes over the CPU test that is least far along** (below 95 %)
-  and starts it afresh, since it is ~50× faster; the CPU slot drops it at its next heartbeat. `admin.py set
-  --gpu-takes-cpu 0` turns that off.
-* CPU leases last 30 minutes with a heartbeat every 5 (fewer D1 writes on the free plan).
-* Results have `program` "Prime95", `cpu_name`, `user` "NAME - <GPU UUID>-CPU", and Prime95's own JSON line under
-  `prime95` (with `error-code`, `security-code`). Proof files are off (`ProofPower=0`): the server has nowhere to
-  keep them.
-
-A server made before the CPU slots needs one change first (new columns):
-`npx wrangler d1 execute dfprp-work --remote --file migrate_cpu.sql`, then `npx wrangler deploy`. An old server
-would hand a CPU slot an ordinary lease; the worker notices (no `kind` in the answer), gives it back and turns the
-CPU slots off.
-
 ## Files
 
 | File | What |
@@ -66,8 +36,7 @@ CPU slots off.
 | `salad_worker.py` | the worker (Python 3 standard library only) |
 | `dispatch/worker.js`, `schema.sql`, `wrangler.toml` | the work server |
 | `admin.py` | command line for the server: add exponents, status, fetch results, pause |
-| `dispatch/migrate_cpu.sql` | one-time change for a server made before the CPU slots |
-| `tests/` | server tests, end-to-end tests with a real dfprp (CPU OpenCL build), CPU-slot tests (`fake_mprime.py`, or a real mprime with `MPRIME_EXE`) |
+| `tests/` | server tests and end-to-end tests with a real dfprp (CPU OpenCL build) |
 | `../.github/workflows/salad-image.yml` | runs the tests, then publishes `ghcr.io/<owner>/dfprp-salad` |
 
 ## Setting up
@@ -98,7 +67,6 @@ Stop the container group when the queue is empty: idle containers are billed too
 cd salad/dispatch && npm install && cd ../..
 python -m unittest salad/tests/test_api.py -v                       # work server, no GPU needed
 DFPRP_EXE=/path/to/dfprp python -m unittest salad/tests/test_e2e.py -v  # real dfprp; needs gmpy2
-DFPRP_EXE=/path/to/dfprp python -m unittest salad/tests/test_cpu.py -v  # CPU slots (MPRIME_EXE=real mprime optional)
 ```
 Without a GPU, build a test dfprp for PoCL (CPU OpenCL) with `CL_DEVICE_TYPE_GPU` replaced by `CL_DEVICE_TYPE_ALL`
 in `gpu_backend.h`, as the workflow does.

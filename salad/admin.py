@@ -76,9 +76,6 @@ def main():
     s.add_argument('--args', help='dfprp options for new tests, comma separated, e.g. "-B 500"')
     s.add_argument('--lease', type=int, help='seconds a lease lasts without heartbeats (default 600)')
     s.add_argument('--idle', type=int, help='seconds an idle worker waits before asking again (default 600)')
-    s.add_argument('--cpu-lease', type=int, help='seconds a Prime95 (CPU) lease lasts without heartbeats (default 1800)')
-    s.add_argument('--gpu-takes-cpu', type=int, choices=(0, 1),
-                   help='1 (default): an idle GPU takes over the CPU test least far along; 0: never')
     sub.add_parser('exp').add_argument('n', type=int)
     sub.add_parser('requeue').add_argument('n', type=int)
     e = sub.add_parser('events')
@@ -103,14 +100,14 @@ def main():
             for m in s['mismatches']:
                 print(f"  n={m['n']}: {m['detail']}")
         if s['gpus']:
-            print('\nGPU / CPU model                 tests  min/n  min at 4.1M  Gerbicz errors')
+            print('\nGPU model                       tests  min/n  min at 4.1M  Gerbicz errors')
             for g in s['gpus']:
                 print(f"  {str(g['gpu'])[:30]:30} {g['tests']:5}  {g['minutes_per_n'] or 0:5}  {g['minutes_at_4_1M'] or 0:11}  "
                       f"{g['gerbicz_errors'] or 0}")
         if s['leased']:
             print('\nrunning:')
             for l in s['leased']:
-                print(f"  n={l['n']} {l.get('kind', 'gpu').upper()} iter {l['iter']} (checkpoint {l['ck_iter']}), lease {l['expires_in']} s, "
+                print(f"  n={l['n']} iter {l['iter']} (checkpoint {l['ck_iter']}), lease {l['expires_in']} s, "
                       f"{l['leases']} lease(s), {l['worker']}")
         if s['errors']:
             print('\nin state error (failed 3 times; see "events --kind fail", then "requeue N"):',
@@ -149,10 +146,6 @@ def main():
             body['dfprp_args'] = a.args
         if a.lease is not None:
             body['lease_seconds'] = a.lease
-        if a.cpu_lease is not None:
-            body['cpu_lease_seconds'] = a.cpu_lease
-        if a.gpu_takes_cpu is not None:
-            body['gpu_takes_cpu'] = bool(a.gpu_takes_cpu)
         if a.idle is not None:
             body['idle_seconds'] = a.idle
         print(need_ok(*go('POST', '/admin/settings', obj=body)[:2]))

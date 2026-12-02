@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# dfprp GPU worker for SaladCloud and Vast.ai (works on any Linux machine with one NVIDIA GPU), plus Prime95 on the
-# spare CPU cores.
+# dfprp GPU worker for SaladCloud (works on any Linux machine with one NVIDIA GPU).
 #
 # Loop: ask the work server (salad/dispatch, a Cloudflare Worker) for an exponent, fetch its latest checkpoint if
 # another machine already started it, run dfprp, upload every new checkpoint (dfprp writes one at each passed Gerbicz
@@ -20,10 +19,6 @@
 #   SELFTEST       full (default) | quick | off
 #   DFPRP_BENCH    1 = before working, time n=4100021 (plain, --fused, --fp64 on full-rate FP64 GPUs) and report it
 #   EXTRA_ARGS     extra dfprp options (tests only, e.g. "-B 30")
-#   CPU_WORKERS    Prime95 slots on the CPU cores: auto (default: half the vCPUs less one; none below 2) or a number
-#   IDLE_EXIT_MINUTES  exit after this long with no work (default 30; 0 on Salad, which restarts containers)
-#   GPU            0 = no GPU on this machine: Prime95 slots only
-#   MPRIME_EXE     a local mprime instead of downloading it (tests)
 import base64
 import gzip
 import hashlib
@@ -455,424 +450,6 @@ class Job:
         return d
 
 
-# ---------------------------------------------------------------- Prime95 on the CPU cores
-
-# mprime (Prime95 for Linux) is downloaded from GIMPS when the container starts (it is not part of the image) and
-# checked against the SHA-256 that mersenne.org publishes. Each CPU slot is one mprime process with one worker and one
-# exponent, at nice 19 so it never slows the GPU's feeder thread. Tests resume across machines from the uploaded
-# Prime95 save file (p_<n>_<c>); a GPU never gets those (the server keeps CPU and GPU checkpoints apart).
-MPRIME_URL = 'https://download.mersenne.ca/gimps/v30/30.19/p95v3019b20.linux64.tar.gz'
-MPRIME_SHA256 = '4ce2377e03deb4cf189523136e26401ba08f67857a128e420dd030d00cdca601'
-MPRIME_URLS = [MPRIME_URL, 'https://www.mersenne.org/download/software/v30/30.19/p95v3019b20.linux64.tar.gz']
-PRIME_TXT = """V24OptionsConverted=1
-WGUID_version=2
-StressTester=0
-UsePrimenet=0
-DialUp=0
-AutoBench=0
-DiskWriteTime={disk_minutes}
-OutputIterations=10000
-ResultsFileIterations=999999999
-ProofPower=0
-PreallocateDisk=0
-"""
-LOCAL_TXT = """WorkerThreads=1
-CoresPerTest=1
-Memory=512 during 7:30-23:30 else 512
-"""
-
-
-def cpu_quota():
-    """vCPUs this container may use: the cgroup CPU limit, else the CPUs it may run on"""
-    for path in ('/sys/fs/cgroup/cpu.max',):
-        try:
-            q, per = open(path).read().split()[:2]
-            if q != 'max':
-                return max(1, int(int(q) / int(per)))
-        except (OSError, ValueError):
-            pass
-    try:
-        q = int(open('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read())
-        per = int(open('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read())
-        if q > 0:
-            return max(1, q // per)
-    except (OSError, ValueError):
-        pass
-    return len(os.sched_getaffinity(0))
-
-
-def cpu_name():
-    try:
-        m = re.search(r'model name\s*:\s*(.+)', open('/proc/cpuinfo').read())
-        return re.sub(r'\s+', ' ', m.group(1)).strip() if m else None
-    except OSError:
-        return None
-
-
-def cpu_slot_count():
-    """CPU_WORKERS: a number, or auto (default): half the vCPUs (they are usually hyperthreads) less one, so the GPU
-    keeps a core; 0 when that leaves fewer than 2"""
-    v = env('CPU_WORKERS', 'auto')
-    if v != 'auto':
-        return max(0, int(v))
-    k = cpu_quota() // 2 - 1
-    return k if k >= 2 else 0
-
-
-def get_mprime(work):
-    """path of a checked mprime, downloading it once per disk; None if it cannot be had"""
-    exe = env('MPRIME_EXE')
-    if exe:
-        return exe if os.path.exists(exe) else None
-    d = os.path.join(work, 'mprime-bin')
-    exe = os.path.join(d, 'mprime')
-    if os.path.exists(exe):
-        return exe
-    os.makedirs(d, exist_ok=True)
-    tgz = os.path.join(d, 'mprime.tar.gz')
-    for url in MPRIME_URLS:
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={'user-agent': f'dfprp-worker/{VERSION}'}),
-                                        timeout=120) as r:
-                data = r.read(64 * 1024 * 1024)
-        except Exception as e:
-            say(f'mprime download from {url} failed: {e}', 'WARN')
-            continue
-        if hashlib.sha256(data).hexdigest() != MPRIME_SHA256:
-            say(f'mprime from {url}: SHA-256 differs from the published one; not used', 'WARN')
-            continue
-        with open(tgz, 'wb') as f:
-            f.write(data)
-        import tarfile
-        with tarfile.open(tgz) as t:
-            m = t.getmember('mprime')
-            if not m.isfile():
-                return None
-            t.extract(m, d, filter='data') if hasattr(tarfile, 'data_filter') else t.extract(m, d)
-        os.chmod(exe, 0o755)
-        os.remove(tgz)
-        return exe
-    return None
-
-
-def p95_iter(text):
-    """last iteration and ms/iter that mprime printed"""
-    its = re.findall(r'Iteration: (\d+) / (\d+)', text)
-    ms = re.findall(r'ms/iter: ([0-9.]+)', text)
-    return (int(its[-1][0]) if its else 0), (float(ms[-1]) if ms else None)
-
-
-def p95_result(results_path, n, c):
-    try:
-        lines = open(results_path, errors='replace').read().splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        line = line.strip()
-        if not line.startswith('{'):
-            continue
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if r.get('n') == n and r.get('c') == -c and r.get('k') == 1 and r.get('b') == 2 and r.get('res64'):
-            return r
-    return None
-
-
-class Mprime:
-    """one mprime process in its own directory"""
-
-    def __init__(self, exe, d, disk_minutes):
-        self.exe, self.dir, self.disk_minutes = exe, d, disk_minutes
-        self.p = None
-
-    def setup(self, n, c, keep):
-        """an empty directory for 2^n-c, keeping only the files named in keep"""
-        os.makedirs(self.dir, exist_ok=True)
-        for f in os.listdir(self.dir):
-            if f not in keep:
-                path = os.path.join(self.dir, f)
-                if os.path.isfile(path):
-                    os.remove(path)
-        with open(os.path.join(self.dir, 'prime.txt'), 'w') as f:
-            f.write(PRIME_TXT.format(disk_minutes=self.disk_minutes))
-        with open(os.path.join(self.dir, 'local.txt'), 'w') as f:
-            f.write(LOCAL_TXT)
-        with open(os.path.join(self.dir, 'worktodo.txt'), 'w') as f:
-            f.write(f'[Worker #1]\nPRP=1,2,{n},-{c}\n')
-
-    def start(self):
-        lf = open(os.path.join(self.dir, 'mprime.log'), 'a')
-        self.p = subprocess.Popen([self.exe, '-d', '-W' + self.dir], cwd=self.dir, stdout=lf, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, preexec_fn=lambda: os.nice(19), start_new_session=True)
-        lf.close()
-
-    def log(self):
-        try:
-            return open(os.path.join(self.dir, 'mprime.log'), errors='replace').read()
-        except OSError:
-            return ''
-
-    def running(self):
-        return self.p is not None and self.p.poll() is None
-
-    def clear(self):
-        if os.path.isdir(self.dir):
-            for f in os.listdir(self.dir):
-                path = os.path.join(self.dir, f)
-                if os.path.isfile(path):
-                    os.remove(path)
-
-    def stop(self, wait=20):
-        """SIGINT: mprime writes its save file and exits"""
-        if not self.running():
-            return
-        try:
-            os.killpg(self.p.pid, signal.SIGINT)
-            self.p.wait(wait)
-        except (subprocess.TimeoutExpired, ProcessLookupError):
-            try:
-                os.killpg(self.p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.p.wait()
-
-
-def cpu_selftest(exe, work):
-    """mprime on 2^20011-25 must give the same RES64 as dfprp's self-test"""
-    n, want = SELFTEST_N
-    m = Mprime(exe, os.path.join(work, 'cpu-selftest'), 10)
-    m.setup(n, 25, keep=())
-    m.start()
-    t0 = time.time()
-    got = None
-    while time.time() - t0 < 600 and not STOP.is_set():
-        r = p95_result(os.path.join(m.dir, 'results.json.txt'), n, 25)
-        if r:
-            got = r
-            break
-        if not m.running():
-            break
-        STOP.wait(1)
-    m.stop(5)
-    if got and got.get('res64') == want and got.get('residue-type') == 1 and got.get('worktype') == 'PRP-3':
-        return True, f'mprime n={n} RES64 {got["res64"]} OK ({time.time() - t0:.0f} s)'
-    tail = '\n    '.join(m.log().strip().splitlines()[-8:])
-    return False, f'mprime n={n}: {got and got.get("res64")} (expected {want})\n    {tail}'
-
-
-class CpuJob:
-    def __init__(self, slot, lease):
-        self.slot, self.w, self.api = slot, slot.w, slot.w.api
-        self.n, self.c, self.lease = lease['n'], lease['c'], lease['lease']
-        self.hb = max(3, int(lease.get('heartbeat_seconds') or 300))
-        self.ck = lease.get('ckpt')
-        self.m = Mprime(slot.exe, slot.dir, slot.disk_minutes)
-        self.save = os.path.join(slot.dir, f'p_{self.n}_{self.c}')
-        self.state = os.path.join(slot.dir, 'state.json')   # {n, c, iter} of the local save file
-        self.uploaded_iter = int(self.ck['iter']) if self.ck else 0
-        self.lost = False
-
-    def ids(self):
-        return {'n': self.n, 'c': self.c, 'lease': self.lease}
-
-    def local_iter(self):
-        try:
-            st = json.load(open(self.state))
-            if st.get('n') == self.n and st.get('c') == self.c and os.path.exists(self.save):
-                return int(st.get('iter') or 0)
-        except (OSError, ValueError):
-            pass
-        return None
-
-    def prepare(self):
-        local = self.local_iter()
-        keep = ('state.json', os.path.basename(self.save)) if local is not None else ()
-        if self.ck and (self.ck.get('kind') or 'gpu') != 'cpu':
-            say(f'cpu{self.slot.k} n={self.n}: the server sent a GPU checkpoint; giving it back', 'WARN')
-            self.api.call('POST', '/api/release', self.ids(), tries=3)
-            return False
-        if self.ck and (local is None or local < int(self.ck['iter'])):
-            blob = self.download()
-            if blob is None:
-                return False
-            self.m.setup(self.n, self.c, keep=())
-            with open(self.save, 'wb') as f:
-                f.write(blob)
-            json.dump({'n': self.n, 'c': self.c, 'iter': int(self.ck['iter'])}, open(self.state, 'w'))
-            say(f'cpu{self.slot.k} n={self.n}: continuing from the uploaded Prime95 file at iteration {self.ck["iter"]}')
-        else:
-            self.m.setup(self.n, self.c, keep=keep)
-            if local is not None:
-                say(f'cpu{self.slot.k} n={self.n}: continuing from this disk\'s Prime95 file at iteration {local}')
-        return True
-
-    def download(self):
-        ck = self.ck
-        parts = []
-        for k in range(int(ck['parts'])):
-            st, b = self.api.call('GET', '/api/ckpt', params={**self.ids(), 'part': k}, raw=True)
-            if st != 200:
-                return None
-            parts.append(b)
-        try:
-            gz = base64.b64decode(b''.join(parts), validate=True)
-            ok = len(gz) == int(ck['bytes']) and hashlib.sha256(gz).hexdigest() == ck['sha256']
-            blob = gzip.decompress(gz) if ok else None
-        except (ValueError, OSError, EOFError):
-            blob = None
-        if blob is None:
-            say(f'cpu{self.slot.k} n={self.n}: the stored Prime95 file is damaged; the server drops it', 'WARN')
-            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.slot.who,
-                                                'reason': 'damaged Prime95 checkpoint', 'bad_ckpt': True})
-        return blob
-
-    def upload(self, it, final=False):
-        try:
-            blob = open(self.save, 'rb').read()
-        except OSError:
-            return
-        if it <= self.uploaded_iter or not blob:
-            return
-        json.dump({'n': self.n, 'c': self.c, 'iter': it}, open(self.state, 'w'))
-        gz = gzip.compress(blob, 6)
-        b64 = base64.b64encode(gz)
-        gen = uuid.uuid4().hex
-        try:
-            for k in range(0, len(b64), PART):
-                st, r = self.api.call('PUT', '/api/ckpt', data=b64[k:k + PART], tries=3 if final else 6,
-                                      params={**self.ids(), 'gen': gen, 'part': k // PART}, timeout=120)
-                if st == 409 or not r.get('ok'):
-                    self.lost = bool(r.get('lost'))
-                    return
-            st, r = self.api.call('POST', '/api/ckpt/commit', tries=3 if final else 6, obj={
-                **self.ids(), 'gen': gen, 'parts': (len(b64) + PART - 1) // PART, 'chars': len(b64),
-                'bytes': len(gz), 'sha256': hashlib.sha256(gz).hexdigest(), 'iter': it})
-        except ConnectionError as e:
-            say(f'cpu{self.slot.k} n={self.n}: Prime95 file not uploaded ({e})', 'WARN')
-            return
-        if r.get('ok'):
-            self.uploaded_iter = it
-        elif r.get('lost'):
-            self.lost = True
-
-    def run(self):
-        if not self.prepare():
-            return 'lost'
-        t0 = time.time()
-        self.m.start()
-        say(f'cpu{self.slot.k} n={self.n}: Prime95 started')
-        results = os.path.join(self.slot.dir, 'results.json.txt')
-        last_hb, last_up, last_sig = time.time(), time.time(), None
-        r = None
-        while not STOP.is_set():
-            r = p95_result(results, self.n, self.c)
-            if r or not self.m.running():
-                break
-            it, _ = p95_iter(self.m.log()[-20000:])
-            try:
-                st = os.stat(self.save)
-                sig = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                sig = None
-            if sig and sig != last_sig and time.time() - last_up >= self.slot.upload_seconds:
-                last_sig, last_up = sig, time.time()
-                self.upload(it)
-            if time.time() - last_hb >= self.hb:
-                last_hb = time.time()
-                try:
-                    st, ans = self.api.call('POST', '/api/heartbeat', {**self.ids(), 'iter': it}, tries=2, timeout=30)
-                    self.lost = self.lost or bool(ans.get('lost'))
-                except ConnectionError:
-                    pass
-            if self.lost:
-                break
-            STOP.wait(5)
-        if r is None:
-            r = p95_result(results, self.n, self.c)
-        if r is None and (STOP.is_set() or self.lost):
-            it, _ = p95_iter(self.m.log()[-20000:])
-            self.m.stop()
-            if self.lost:
-                say(f'cpu{self.slot.k} n={self.n}: taken over by another machine (or finished); dropped', 'WARN')
-                self.m.clear()
-                return 'lost'
-            self.upload(it, final=True)
-            try:
-                self.api.call('POST', '/api/release', self.ids(), tries=2, timeout=10)
-            except ConnectionError:
-                pass
-            return 'stopped'
-        self.m.stop(10)
-        log = self.m.log()
-        if r is None:
-            tail = '\n'.join(log.strip().splitlines()[-15:])
-            say(f'cpu{self.slot.k} n={self.n}: Prime95 stopped without a result:\n{tail}', 'WARN')
-            self.api.call('POST', '/api/fail', {**self.ids(), 'worker': self.slot.who, 'bad_ckpt': False,
-                                                'reason': f'Prime95 exit {self.m.p.returncode}: {tail[-2500:]}'})
-            return 'failed'
-        _, ms = p95_iter(log)
-        prog = r.get('program') if isinstance(r.get('program'), dict) else {}
-        d = {'n': self.n, 'k': 1, 'b': 2, 'c': -self.c, 'worktype': r.get('worktype'), 'residue-type': r.get('residue-type'),
-             'status': r.get('status'), 'res64': r.get('res64'), 'res2048': r.get('res2048'), 'program': 'Prime95',
-             'version': f'{prog.get("version")}b{prog.get("build")}' if prog else None,
-             'cpu_name': self.slot.cpu, 'fft-length': r.get('fft-length'),
-             'error-code': r.get('error-code'), 'security-code': r.get('security-code'),
-             'proof': r.get('proof') or {'version': None, 'power': None, 'hashsize': None, 'md5': None},
-             'errors': r.get('errors') or {}, 'seconds': round(time.time() - t0, 1), 'ms_per_iter': ms,
-             'timestamp': time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime()),
-             'user': f'{self.w.name} - {self.w.machine}-CPU', 'prime95': r}
-        say(f'cpu{self.slot.k} n={self.n} {"PRP!" if d["status"] == "P" else "composite"} RES64 {d["res64"]} '
-            f'({d["seconds"] / 3600:.1f} h here)')
-        self.w.submit(d, self.lease)
-        self.m.clear()
-        return 'done'
-
-
-class CpuSlot(threading.Thread):
-    def __init__(self, w, k, exe):
-        super().__init__(name=f'cpu{k}', daemon=True)
-        self.w, self.k, self.exe = w, k, exe
-        self.dir = os.path.join(w.work, 'cpu', f'slot{k}')
-        self.cpu = cpu_name()
-        self.who = f'{w.name} | {w.machine} | CPU slot {k} | {self.cpu}'
-        self.disk_minutes = int(env('CPU_SAVE_MINUTES', 10))
-        self.upload_seconds = float(env('CPU_UPLOAD_SECONDS', 900))
-        self.busy = False
-
-    def run(self):
-        fails = 0
-        while not STOP.is_set():
-            try:
-                st, lease = self.w.api.call('POST', '/api/lease', {'worker': self.who, 'kind': 'cpu'})
-            except ConnectionError:
-                break
-            if lease.get('n') and lease.get('kind') != 'cpu':
-                # a work server without CPU support handed out a GPU-style lease: give it back and stop the CPU slots
-                self.w.api.call('POST', '/api/release', {'n': lease['n'], 'c': lease['c'], 'lease': lease['lease']},
-                                tries=3)
-                say('the work server does not know CPU workers yet (deploy the new worker.js); CPU slots off', 'WARN')
-                return
-            if not lease.get('ok') or 'wait' in lease:
-                self.busy = False
-                sleep(lease.get('wait', 60) * (0.8 + 0.4 * random.random()))
-                continue
-            self.busy = True
-            try:
-                out = CpuJob(self, lease).run()
-            except ConnectionError:
-                break
-            except Exception as e:   # never let a CPU slot take the GPU worker down
-                say(f'cpu{self.k}: {e!r}', 'ERROR')
-                out = 'failed'
-            fails = fails + 1 if out == 'failed' else 0
-            if fails >= 3:
-                self.w.report('note', f'CPU slot {self.k} stopped after 3 failures in a row')
-                return
-        self.busy = False
-
-
 # ---------------------------------------------------------------- the worker
 
 class Worker:
@@ -885,29 +462,18 @@ class Worker:
         self.work = env('WORK_DIR', '/work')
         self.d = Dfprp(env('DFPRP_EXE', '/opt/dfprp/dfprp'), env('DFPRP_DEV', '0'), shlex.split(env('EXTRA_ARGS', '')))
         self.who = self.name
-        self.machine = env('SALAD_MACHINE_ID', socket.gethostname())
-        self.slots = []
-        self.submit_lock = threading.Lock()
         self.pending = os.path.join(self.work, 'pending')
         os.makedirs(self.pending, exist_ok=True)
 
     def submit(self, result, lease):
         """keeps the result on disk until the server has it (a restart on the same node sends it then)"""
-        with self.submit_lock:
-            self._submit(result, lease)
-
-    def _submit(self, result, lease):
-        path = os.path.join(self.pending, f'{result["n"]}_{int(time.time() * 1000)}_{threading.current_thread().name}.json')
+        path = os.path.join(self.pending, f'{result["n"]}_{int(time.time() * 1000)}.json')
         with open(path + '.tmp', 'w') as f:
             json.dump({'result': result, 'lease': lease}, f)
         os.replace(path + '.tmp', path)
-        self._flush()
+        self.flush_pending()
 
     def flush_pending(self):
-        with self.submit_lock:
-            return self._flush()
-
-    def _flush(self):
         for f in sorted(os.listdir(self.pending)):
             if not f.endswith('.json'):
                 continue
@@ -944,58 +510,13 @@ class Worker:
         self.report('bad_node', why)
         if salad_reallocate(f'dfprp: {why}'[:200]):
             say('asked Salad for another node')
-        # on Salad, idle instead of exiting at once: a container that keeps failing and restarting breaks Salad's terms
-        # (6.19). Elsewhere (Vast.ai etc.) exit now, so the rented machine stops and stops costing GPU time.
-        sleep(float(env('BAD_NODE_SLEEP', 3600 if env('SALAD_MACHINE_ID') else 0)))
-        self.stop_slots()
+        # idle instead of exiting at once: a container that keeps failing and restarting breaks Salad's terms (6.19)
+        sleep(float(env('BAD_NODE_SLEEP', 3600)))
         sys.exit(1)
-
-    def start_slots(self, gpu_uuid):
-        k = cpu_slot_count()
-        if k <= 0:
-            say(f'CPU slots: none ({cpu_quota()} vCPUs; CPU_WORKERS={env("CPU_WORKERS", "auto")})')
-            return
-        exe = get_mprime(self.work)
-        if not exe:
-            self.report('note', 'CPU slots off: mprime could not be downloaded')
-            return
-        ok, text = cpu_selftest(exe, self.work)
-        say('CPU self-test: ' + text)
-        if not ok:
-            self.report('note', 'CPU slots off: mprime self-test failed\n' + text)
-            return
-        if gpu_uuid:
-            self.machine = gpu_uuid
-        self.slots = [CpuSlot(self, i + 1, exe) for i in range(k)]
-        for t in self.slots:
-            t.start()
-        msg = f'{k} Prime95 slot(s) on {cpu_quota()} vCPUs ({cpu_name()})'
-        say('CPU: ' + msg)
-        self.report('note', msg)
-
-    def stop_slots(self):
-        STOP.set()
-        for t in self.slots:
-            t.join(90)
 
     def main(self):
         say(f'dfprp Salad worker {VERSION}; work server {self.api.url}; results as "{self.name} - <GPU UUID>"')
         self.flush_pending()
-        idle_exit = 60 * float(env('IDLE_EXIT_MINUTES', 0 if env('SALAD_MACHINE_ID') else 30))
-        if env('GPU', '1') == '0':          # a machine without a GPU: Prime95 slots only
-            self.who = f'{self.name} | CPU only | {self.machine}'
-            self.start_slots(None)
-            idle_since = None
-            while self.slots and any(t.is_alive() for t in self.slots) and not STOP.is_set():
-                idle_since = None if any(t.busy for t in self.slots) else (idle_since or time.time())
-                if idle_exit and idle_since and time.time() - idle_since >= idle_exit:
-                    say(f'no work for {idle_exit / 60:.0f} minutes: exiting')
-                    break
-                STOP.wait(5)
-            self.stop_slots()
-            self.flush_pending()
-            say('stopped')
-            return
         mode = env('SELFTEST', 'full')
         info = {}
         if mode != 'off':
@@ -1013,8 +534,6 @@ class Worker:
             text = bench(self.d, self.work, info)
             say('benchmark:\n' + text)
             self.report('bench', text)
-        self.start_slots(info.get('uuid'))
-        idle_since = None
         failed = []   # exponents that failed here since the last success
         while not STOP.is_set():
             self.flush_pending()
@@ -1024,17 +543,9 @@ class Worker:
                 break
             if not lease.get('ok') or 'wait' in lease:
                 why = lease.get('reason') or lease.get('error')
-                busy = any(t.busy for t in self.slots)
-                idle_since = idle_since or time.time()
-                if idle_exit and not busy and time.time() - idle_since >= idle_exit:
-                    say(f'no work for {idle_exit / 60:.0f} minutes: exiting, so this machine stops costing GPU time')
-                    self.report('note', f'idle {idle_exit / 60:.0f} min: worker exits')
-                    break
                 say(f'no exponent for now ({why}); asking again in {lease.get("wait", 60)} s')
-                sleep(min(lease.get('wait', 60), max(30, idle_exit / 3) if idle_exit else 1e9)
-                      * (0.8 + 0.4 * random.random()))
+                sleep(lease.get('wait', 60) * (0.8 + 0.4 * random.random()))
                 continue
-            idle_since = None
             say(f'got n={lease["n"]}' + (f' (checkpoint at iteration {lease["ckpt"]["iter"]})' if lease.get('ckpt') else ''))
             try:
                 outcome = Job(self, lease).run()
@@ -1048,7 +559,6 @@ class Worker:
                     self.bad_node(f'dfprp failed {len(failed)} times in a row on this GPU (n = {sorted(set(failed))})')
             elif outcome == 'done':
                 failed = []
-        self.stop_slots()
         self.flush_pending()
         say('stopped')
 
