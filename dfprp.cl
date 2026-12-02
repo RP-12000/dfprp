@@ -109,6 +109,7 @@ DEVFN C mulmi(C a, int dir) { return dir > 0 ? D2(a.y, -a.x) : D2(-a.y, a.x); } 
 DEVFN C muli(C a) { return D2(-a.y, a.x); }
 DEVFN C chalf(C a) { return D2(a.x * 0.5, a.y * 0.5); }
 DEVFN C csqrthalf(C a) { return D2(a.x * SQRT1_2D, a.y * SQRT1_2D); }
+DEVFN C cscale(C a, double s) { return D2(a.x * s, a.y * s); }
 #else
 typedef float2 df;     // weight table entry: (FP32 weight, bits of the GF(p) weight factor)
 typedef float4 C;
@@ -165,7 +166,39 @@ DEVFN void dft8(C* x, int dir) {
     for (int q = 0; q < 4; ++q) { x[q] = cadd(e[q], o[q]); x[q + 4] = csub(e[q], o[q]); }
 }
 
-// One Stockham stage, in place in local memory a (NB arrays of length P), radix R (8, 4 or 2), sub-length PS.
+// radix 3 and 5 (FP64 mode only: lengths 9/8, 5/4 and 3/2 times a power of two)
+#ifdef FP64
+#define SIN3 0.86602540378443864676   // sin(2 pi / 3)
+#define COS5A 0.30901699437494742410  // cos(2 pi / 5)
+#define COS5B -0.80901699437494742410 // cos(4 pi / 5)
+#define SIN5A 0.95105651629515357212  // sin(2 pi / 5)
+#define SIN5B 0.58778525229247312917  // sin(4 pi / 5)
+DEVFN void dft3(C* x, int dir) {
+    C t1 = cadd(x[1], x[2]);
+    C t2 = csub(x[0], chalf(t1));
+    C t3 = mulmi(cscale(csub(x[1], x[2]), SIN3), dir);
+    x[0] = cadd(x[0], t1);
+    x[1] = cadd(t2, t3);
+    x[2] = csub(t2, t3);
+}
+DEVFN void dft5(C* x, int dir) {
+    C a1 = cadd(x[1], x[4]), a2 = cadd(x[2], x[3]), b1 = csub(x[1], x[4]), b2 = csub(x[2], x[3]);
+    C r1 = cadd(x[0], cadd(cscale(a1, COS5A), cscale(a2, COS5B)));
+    C r2 = cadd(x[0], cadd(cscale(a1, COS5B), cscale(a2, COS5A)));
+    C i1 = mulmi(cadd(cscale(b1, SIN5A), cscale(b2, SIN5B)), dir);
+    C i2 = mulmi(csub(cscale(b1, SIN5B), cscale(b2, SIN5A)), dir);
+    x[0] = cadd(x[0], cadd(a1, a2));
+    x[1] = cadd(r1, i1);
+    x[4] = csub(r1, i1);
+    x[2] = cadd(r2, i2);
+    x[3] = csub(r2, i2);
+}
+#define DFT_ODD(x, R, dir) { if ((R) == 3) dft3(x, dir); else dft5(x, dir); }
+#else
+#define DFT_ODD(x, R, dir) {}
+#endif
+
+// One Stockham stage, in place in local memory a (NB arrays of length P), radix R (8, 5, 4, 3 or 2), sub-length PS.
 // tw[j] = exp(-2 pi i j / P).
 #define FFT_STAGE(a, P, NB, R, PS, tw, dir)                                                          \
     {                                                                                                \
@@ -193,7 +226,8 @@ DEVFN void dft8(C* x, int dir) {
                 }                                                                                    \
                 if ((R) == 8) dft8(x[u], dir);                                                       \
                 else if ((R) == 4) dft4(x[u], dir);                                                  \
-                else dft2(x[u]);                                                                     \
+                else if ((R) == 2) dft2(x[u]);                                                       \
+                else DFT_ODD(x[u], R, dir)                                                           \
                 const uint j = (i - k) * (R) + k;                                                    \
                 _Pragma("unroll") for (uint r = 0; r < (R); ++r) a[arr * (P) + j + r * (PS)] = x[u][r]; \
             }                                                                                        \
@@ -252,14 +286,33 @@ DEVFN long bal(long v, uint b, long* carry) {
 // twN1[i] = w_N^i for i < W ; twN2[i] = w_N^(W i) = w_H^i for i < H
 DEVFN C twN(GLOBAL const C* twN1, GLOBAL const C* twN2, uint e) { return cmul(twN1[e % W], twN2[e / W]); }
 #define TWN(e) twN(twN1, twN2, (e))
+// DIAG (-diag k: timing diagnosis only, the results are meaningless) switches parts off: bit 0 / bit 1 = no line /
+// column FFT stages (the host leaves WSTAGES / HSTAGES empty), bit 2 = no weights, rounding and carry arithmetic,
+// bit 3 = no four-step twist, bit 4 = no pair squaring.
+#ifndef DIAG
+#define DIAG 0
+#endif
+#if DIAG & 8
+#define TWIST(v, e) (v)
+#define UNTWIST(v, e) (v)
+#else
+#define TWIST(v, e) cmul((v), TWN(e))
+#define UNTWIST(v, e) cmul((v), conjg(TWN(e)))
+#endif
 
 // digits (d0, d1) of complex element m -> weighted value
 #ifdef FP64
 DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
+#if DIAG & 4
+    return D2((double)d0, (double)d1);
+#endif
     return D2((double)d0 * wgtF(WT, 2 * m, PT_CE0(pt)), (double)d1 * wgtF(WT, 2 * m + 1, PT_CE1(pt)));
 }
 #else
 DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
+#if DIAG & 4
+    return MKH((float)d0, (float)d1, tomod(d0), tomod(d1));
+#endif
     return MKH((float)d0 * wgtF(WT, 2 * m, PT_CE0(pt)), (float)d1 * wgtF(WT, 2 * m + 1, PT_CE1(pt)),
                mmul(tomod(d0), wgtM(WT, 2 * m, PT_ROT0(pt))), mmul(tomod(d1), wgtM(WT, 2 * m + 1, PT_ROT1(pt))));
 }
@@ -288,7 +341,7 @@ KERNEL fwdW(GLOBAL const DT* D, GLOBAL const CS* CY, GLOBAL const df* WT, GLOBAL
 #define NB_ 1
     FFTW_RUN(s1, twW, 1)
 #undef NB_
-    for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = cmul(s1[kw], TWN(h * kw));
+    for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = TWIST(s1[kw], h * kw);
 }
 
 // square step for a pair (k, N-k): Vk, Vn in/out. t2 = w_N^k.
@@ -356,9 +409,11 @@ DEVFN void tailImpl(LOCAL C* s1, GLOBAL C* A, GLOBAL const C* Bf, GLOBAL const C
             colA = c; colB = W - c; kk = c + W * kh;
         }
         C a = pa[ia], b = pb[ib];
+#if !(DIAG & 16)
         C tw2 = TWN(kk);
         if (mode == 0) sqpair(&a, &b, tw2);
         else mulpair(&a, &b, Bf[ia * W + colA], Bf[ib * W + colB], tw2);
+#endif
         pa[ia] = a;
         if (!(pa == pb && ia == ib)) pb[ib] = b;
     }
@@ -401,6 +456,12 @@ DEVFN long hround(float zf, uint r, float* err) {
 
 // inverse half for element m of value v: rounded digits (d0, d1) and the split carry; returns the round-off
 DEVFN float unweigh(GLOBAL const df* WT, uint pt, uint m, C v, int mulc, int2* dig, long* cy) {
+#if DIAG & 4
+    *dig = I2((int)v.x & 7, (int)v.y & 7);
+    cy[0] = 0;
+    cy[1] = 0;
+    return 0.0f;
+#endif
     const uint ce0 = PT_CE0(pt), ce1 = PT_CE1(pt);
     float e0, e1;
 #ifdef FP64
@@ -431,7 +492,7 @@ KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT
     LDS uint lerr;
     const uint h = group_id(), t = local_id();
     if (t == 0) lerr = 0;
-    for (uint kw = t; kw < W; kw += WG) s1[kw] = cmul(A[h * W + kw], conjg(TWN(h * kw)));
+    for (uint kw = t; kw < W; kw += WG) s1[kw] = UNTWIST(A[h * W + kw], h * kw);
     BARRIER();
 #define NB_ 1
     FFTW_RUN(s1, twW, -1)
@@ -480,7 +541,7 @@ KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOB
     const uint g = group_id(), t = local_id();
     const uint h = g < H ? g : g - H;
     if (t == 0) lerr = 0;
-    for (uint kw = t; kw < W; kw += WG) s1[kw] = cmul(A[h * W + kw], conjg(TWN(h * kw)));
+    for (uint kw = t; kw < W; kw += WG) s1[kw] = UNTWIST(A[h * W + kw], h * kw);
     BARRIER();
 #define NB_ 1
     FFTW_RUN(s1, twW, -1)
@@ -528,5 +589,5 @@ KERNEL carryFused(GLOBAL C* A, volatile GLOBAL CS* SH, GLOBAL const df* WT, GLOB
 #define NB_ 1
     FFTW_RUN(s1, twW, 1)
 #undef NB_
-    for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = cmul(s1[kw], TWN(h * kw));
+    for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = TWIST(s1[kw], h * kw);
 }

@@ -54,6 +54,12 @@ cutoff. n within 32 of a multiple of L/4 (more round-off) takes the next length.
 | 1024K | 16.95 | 17,773,363 | 15.8 | 16,567,500 |
 | 2048K | 16.5 | 34,603,008 | 15.5 | 32,505,856 |
 
+FP64 mode also has lengths between the powers of two, from 64K up: 9/8, 5/4 and 3/2 times a power of two (72K, 80K,
+96K, ..., 288K, 320K, 384K, ...), with radix-3 and radix-5 column stages. Their limit is interpolated between the
+neighbouring powers of two, less 0.1 bit: 288K 16.26 bits/word (n <= 4,794,537), 320K 16.22 (5,314,811), 384K 16.15
+(6,351,916); round-off at these cutoffs measured about 0.21. So an n just above 4,299,161 runs at 288K, not 512K.
+`-len L` forces one of these lengths (`-L k` forces 2^k).
+
 The FP64 limits come from round-off surveys on a Radeon 780M (OpenCL). Larger n (longer lengths were not measured)
 are refused.
 

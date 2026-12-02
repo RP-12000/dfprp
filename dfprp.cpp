@@ -4,6 +4,8 @@
 // FFT length L = 2^k. Gerbicz error check; checkpoint/resume.
 // usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]
 //              [--fused]   (chain squarings with the carryFused kernel: two kernels per squaring instead of three)
+//              [-diag k]   (timing diagnosis with -iters, results meaningless: 1 no line FFT, 2 no column FFT,
+//                           4 no weights/rounding/carries, 8 no twist, 16 no pair squaring; add them up)
 //              [-wg k] [-wgt k] [-tg k]   (tuning: work-items per group of the line kernels and of the tail
 //                                          kernels, tail columns per group; defaults 128, 128, 2)
 //        dfprp -bench [-dev i] [-quick] [-out file.json]
@@ -107,6 +109,30 @@ static double maxBitsFor(uint32_t k, bool fp64) {
         return k <= 14 ? 17.5 : k == 15 ? 17.25 : k == 16 ? 17.0 : k == 17 ? 16.75 : k == 18 ? 16.4 : k == 19 ? 16.15
              : k == 20 ? 15.8 : k == 21 ? 15.5 : 0;
     return k <= 17 ? 17.7 : k == 18 ? 17.45 : k == 19 ? 17.2 : k == 20 ? 16.95 : k == 21 ? 16.5 : 0;
+}
+// largest bits/word for FFT length L; 0 = not supported. Besides the powers of two, FP64 mode has 9/8, 5/4 and 3/2
+// times a power of two from 64K up (radix-3 and radix-5 column stages; the default mode needs L-th roots of c in
+// GF(2^31 - 1), which exist only for powers of two). Their limit is interpolated between the neighbouring powers of
+// two, less a margin: round-off checked on a Radeon 780M at the cutoffs.
+static double maxBitsL(uint64_t L, bool fp64) {
+    if (L < 64 || L > (1u << 21)) return 0;
+    if (!(L & (L - 1))) return maxBitsFor(ilog2(L), fp64);
+    if (!fp64 || L < 65536) return 0;
+    uint64_t p = 1;
+    while (2 * p < L) p *= 2;  // p < L < 2 p
+    if (L * 8 != p * 9 && L * 4 != p * 5 && L * 2 != p * 3) return 0;
+    const double lo = maxBitsFor(ilog2(p), true), hi = maxBitsFor(ilog2(p) + 1, true);
+    return lo + (hi - lo) * std::log2((double)L / (double)p) - 0.1;
+}
+// the FFT lengths of a mode, increasing
+static std::vector<uint64_t> fftLengths(bool fp64) {
+    std::vector<uint64_t> v;
+    for (uint64_t p = 64; p <= (1u << 21); p *= 2) {
+        v.push_back(p);
+        for (uint64_t q : {p / 8 * 9, p / 4 * 5, p / 2 * 3})
+            if (maxBitsL(q, fp64) > 0) v.push_back(q);
+    }
+    return v;
 }
 // n within 32 of a multiple of L/4: more round-off, the next length is used
 static bool nearFraction(uint64_t n, uint64_t L) {
@@ -296,6 +322,7 @@ int main(int argc, char** argv) {
     long long cc = 25;
     if (argc > 2 && argv[2][0] != '-') { cc = std::atoll(argv[2]); ai = 3; }
     int logL = 0;
+    long long lenArg = 0;  // -len: the FFT length itself
     long long iters_limit = 0;
     bool prof = false;
     int devIdx = 0;
@@ -305,11 +332,13 @@ int main(int argc, char** argv) {
     int fp64Arg = -1;  // -1: FP64 on GPUs with full-rate FP64, FP32+M31 elsewhere; --fp64 / --fp32 force one
     bool fused = false;  // --fused: chain squarings with carryFused
     int wgArg = 0, wgtArg = 0, tgArg = 0;  // -wg, -wgt, -tg: 0 = default
+    int diag = 0;  // -diag: parts of the kernels switched off, to see where the time goes
     for (; ai < argc; ++ai) {
         std::string a = argv[ai];
         if (a == "--fp64" || a == "-fp64") fp64Arg = 1;
         else if (a == "--fp32" || a == "-fp32") fp64Arg = 0;
         else if (a == "-L" && ai + 1 < argc) logL = std::atoi(argv[++ai]);
+        else if (a == "-len" && ai + 1 < argc) lenArg = std::atoll(argv[++ai]);
         else if (a == "-iters" && ai + 1 < argc) iters_limit = std::atoll(argv[++ai]);
         else if (a == "-prof") prof = true;
         else if (a == "-dev" && ai + 1 < argc) devIdx = std::atoi(argv[++ai]);
@@ -321,7 +350,12 @@ int main(int argc, char** argv) {
         else if (a == "-wg" && ai + 1 < argc) wgArg = std::atoi(argv[++ai]);
         else if (a == "-wgt" && ai + 1 < argc) wgtArg = std::atoi(argv[++ai]);
         else if (a == "-tg" && ai + 1 < argc) tgArg = std::atoi(argv[++ai]);
+        else if (a == "-diag" && ai + 1 < argc) diag = std::atoi(argv[++ai]);
         else { logFatal("bad arg %s", a.c_str()); return 1; }
+    }
+    if (diag && (diag < 0 || diag > 31 || iters_limit <= 0)) {
+        logFatal("-diag takes 1..31 and needs -iters: it only times the kernels, the results are meaningless");
+        return 1;
     }
     // ---- GPU: CUDA on NVIDIA (when built with DFPRP_CUDA), OpenCL otherwise. The arithmetic mode: FP64 on GPUs with
     // full-rate FP64 (or --fp64), FP32 + M31 elsewhere (or --fp32).
@@ -334,17 +368,26 @@ int main(int argc, char** argv) {
     // (n <= 4,574,412), 512K 17.2 (9,017,753), 1024K 16.95 (17,773,363), 2048K 16.5 (34,603,008).
     // Longer lengths were not measured, so larger n are refused.
     // n just below L * q / 4 (q integer) has an almost periodic digit-width pattern and ~0.05-0.15 more round-off at
-    // the same bits/word, so within 32 of such a point the next length is used. -L k forces L = 2^k (the benchmark).
+    // the same bits/word, so within 32 of such a point the next length is used. -L k forces L = 2^k (the benchmark),
+    // -len L any length of the mode. FP64 mode has lengths between the powers of two (maxBitsL).
     uint64_t L = 0;
-    if (logL) L = 1ull << logL;
-    else
-        for (uint64_t cand = 64;; cand *= 2) {
-            if (cand > (1u << 21)) { L = cand; break; }  // refused below
-            if ((double)n / (double)cand <= maxBitsFor(ilog2(cand), fp64)) {
-                L = nearFraction(n, cand) && cand < (1u << 21) ? 2 * cand : cand;
+    if (lenArg) {
+        if (maxBitsL((uint64_t)lenArg, fp64) <= 0) {
+            logFatal("-len %lld: not an FFT length of %s mode", lenArg, fp64 ? "FP64" : "FP32+M31");
+            return 1;
+        }
+        L = (uint64_t)lenArg;
+    } else if (logL) {
+        L = 1ull << logL;
+    } else {
+        const std::vector<uint64_t> cands = fftLengths(fp64);
+        L = 1ull << 22;  // refused below when no length fits
+        for (size_t i = 0; i < cands.size(); ++i)
+            if ((double)n / (double)cands[i] <= maxBitsL(cands[i], fp64)) {
+                L = nearFraction(n, cands[i]) && i + 1 < cands.size() ? cands[i + 1] : cands[i];
                 break;
             }
-        }
+    }
     if (L > (1u << 21)) {  // longer lengths have not been measured
         logFatal("n = %u is too large: the longest FFT length measured is 2048K (n up to %llu in this mode)", n,
                  (unsigned long long)((double)(1u << 21) * maxBitsFor(21, fp64)));
@@ -355,18 +398,18 @@ int main(int argc, char** argv) {
     // bits/word limit; otherwise the checkpoint cannot be used here.
     char ckname[128];
     std::snprintf(ckname, sizeof(ckname), "dfprp_%u_%lld.ckpt", n, cc);
-    if (gec && iters_limit == 0 && resume && !logL) {
+    if (gec && iters_limit == 0 && resume && !logL && !lenArg) {
         if (FILE* f = std::fopen(ckname, "rb")) {
             uint64_t hdr[4];
             if (std::fread(hdr, 8, 4, f) == 4 && hdr[0] == n && hdr[1] == (uint64_t)cc && hdr[2] != L) {
                 const uint64_t Lc = hdr[2];
-                const bool pow2 = Lc >= 64 && Lc <= (1u << 21) && (Lc & (Lc - 1)) == 0;
-                if (pow2 && (Lc > L || (double)n / (double)Lc <= maxBitsFor(ilog2(Lc), fp64))) {
+                const double lim = maxBitsL(Lc, fp64);  // 0: not a length of this mode
+                if (lim > 0 && (Lc > L || (double)n / (double)Lc <= lim)) {
                     logInfo("using the checkpoint's FFT length %llu (this mode would pick %llu)",
                             (unsigned long long)Lc, (unsigned long long)L);
                     L = Lc;
                 } else {
-                    logWarn("the checkpoint %s is for FFT length %llu, too short for %s mode: starting over", ckname,
+                    logWarn("the checkpoint %s is for FFT length %llu, which %s mode cannot use here: starting over", ckname,
                             (unsigned long long)Lc, fp64 ? "FP64" : "FP32+M31");
                 }
             }
@@ -401,11 +444,13 @@ int main(int argc, char** argv) {
     if (WGTc != WGc) std::snprintf(wgt, sizeof(wgt), " WGT=%u", WGTc);
     logInfo("n=%u c=%lld  L=%llu (%.3f bits/word)  W=%u H=%u TG=%u WG=%u%s  [%s]", n, cc, (unsigned long long)L,
             (double)n / L, W, H, TGc, WGc, wgt, fp64 ? "FP64" : "FP32+M31");
-    // radix-8/4/2 Stockham stages of a power-of-two line FFT, as STW(R, PS) / STH(R, PS) items for dfprp.cl
+    // Stockham stages of a line FFT (radix 3 and 5 first, then 8, 4, 2), as STW(R, PS) / STH(R, PS) items for dfprp.cl
     auto stages = [](uint32_t P, const char* tag) {
         std::string out;
         uint32_t ps = 1, rest = P;
         auto add = [&](uint32_t R) { char b[64]; std::snprintf(b, sizeof(b), "%s(%u,%u) ", tag, R, ps); out += b; ps *= R; rest /= R; };
+        while (rest % 3 == 0) add(3);  // FP64 lengths 9/8 and 3/2 times a power of two
+        while (rest % 5 == 0) add(5);  // 5/4 times a power of two
         uint32_t e = 0;
         while ((1u << e) < rest) ++e;
         uint32_t n8 = e / 3, n4 = 0, n2 = 0;
@@ -443,8 +488,12 @@ int main(int argc, char** argv) {
         std::string src = b;
         if (dig16) src += "#define DIG16 1\n";
         if (fp64) src += "#define FP64 1\n";
-        src += "#define WSTAGES " + stages(W, "STW") + "\n";
-        src += "#define HSTAGES " + stages(H, "STH") + "\n";
+        if (diag) {
+            logWarn("-diag %d: parts of the kernels are switched off, the residue below is meaningless", diag);
+            src += "#define DIAG " + std::to_string(diag) + "\n";
+        }
+        src += "#define WSTAGES " + (diag & 1 ? std::string() : stages(W, "STW")) + "\n";
+        src += "#define HSTAGES " + (diag & 2 ? std::string() : stages(H, "STH")) + "\n";
         src += ss.str();
         std::string log;
         if (!gpu->build(src, log)) {
@@ -829,7 +878,7 @@ int main(int argc, char** argv) {
         logInfo("%s iter %lld/%lld  %.4f ms/iter  maxerr %.4f  ETA %.1f min  (elapsed %.1f s)", tag, done, todo, msit,
                 e2 / 4294967295.0, msit * (todo - done) / 60000.0, el);
         tl = now; itl = done;
-        if (e2 / 4294967295.0 > 0.42) {
+        if (e2 / 4294967295.0 > 0.42 && !diag) {
             if (inGec) {  // a digit may have been rounded the wrong way: redo the block from the last Gerbicz check
                 logWarn("round-off %.4f too large: the current Gerbicz block will be redone", e2 / 4294967295.0);
                 suspect = true;
