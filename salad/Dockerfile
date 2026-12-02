@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 ocl-icd
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/OpenCL/vendors && echo libnvidia-opencl.so.1 > /etc/OpenCL/vendors/nvidia.icd
 COPY --from=build /out/ /opt/dfprp/
-COPY salad/salad_worker.py /opt/dfprp/
+COPY salad/salad_worker.py tools/tune.sh /opt/dfprp/
 # NVIDIA_DISABLE_REQUIRE: start on hosts whose driver is older than CUDA 12.8 too (the OpenCL fallback covers them)
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \

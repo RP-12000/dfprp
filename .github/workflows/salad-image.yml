@@ -5,7 +5,7 @@ name: Salad worker image
 on:
   push:
     branches: [master]
-    paths: ['dfprp.cpp', 'dfprp.cl', 'gpu_backend.h', 'logline.h', 'salad/**', '.github/workflows/salad-image.yml']
+    paths: ['dfprp.cpp', 'dfprp.cl', 'gpu_backend.h', 'logline.h', 'tools/tune.sh', 'salad/**', '.github/workflows/salad-image.yml']
   workflow_dispatch:
 
 permissions:
@@ -35,6 +35,8 @@ jobs:
             /tmp/cpu/dfprp.cpp -o /tmp/cpu/dfprp -lOpenCL
       - name: Work server tests
         run: python -m unittest salad/tests/test_api.py -v
+      - name: DFPRP_TUNE helpers
+        run: python -m unittest salad/tests/test_tune.py -v
       - name: End-to-end tests (real dfprp, simulated preemption)
         env:
           DFPRP_EXE: /tmp/cpu/dfprp

@@ -61,6 +61,9 @@ disappear at any moment without notice, so the work is organised around that:
 
 Stop the container group when the queue is empty: idle containers are billed too.
 
+`DFPRP_TUNE=1` runs `tools/tune.sh` once before taking work (about 6 minutes on a V100) and sends its whole output
+to the server as `bench` events ("tune part i/k"); read them with `admin.py events`. The worker then works as usual.
+
 ## Testing
 
 ```

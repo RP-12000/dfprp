@@ -18,6 +18,7 @@
 #   WORK_DIR       default /work
 #   SELFTEST       full (default) | quick | off
 #   DFPRP_BENCH    1 = before working, time n=4100021 (plain, --fused, --fp64 on full-rate FP64 GPUs) and report it
+#   DFPRP_TUNE     1 = before working, run tools/tune.sh (about 6 minutes on a V100) and report its whole output
 #   EXTRA_ARGS     extra dfprp options (tests only, e.g. "-B 30")
 import base64
 import gzip
@@ -212,6 +213,43 @@ def bench(d, work, info):
         lines.append(f'--- {" ".join(extra) or "default"} (exit {code})')
         lines += ['    ' + l for l in keep]
     return '\n'.join(lines)
+
+
+def tune(d, work):
+    """tools/tune.sh (copied to the image as /opt/dfprp/tune.sh): option matrix, per-kernel times, 512K, utilisation,
+    several tests at once; its whole output goes to the server as a 'bench' report"""
+    script = env('TUNE_SCRIPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tune.sh'))
+    args = ['bash', script, d.exe, env('TUNE_N', '4280021')]
+    tdir = os.path.join(work, 'tune')
+    os.makedirs(tdir, exist_ok=True)
+    try:
+        p = subprocess.run(args, cwd=tdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=d.env,
+                           timeout=float(env('TUNE_TIMEOUT', 3600)))
+        out, code = p.stdout.decode(errors='replace'), p.returncode
+    except subprocess.TimeoutExpired as e:
+        out, code = (e.stdout or b'').decode(errors='replace') + '\n(timed out)', 'timeout'
+    except OSError as e:
+        out, code = str(e), 'error'
+    return f'tune.sh {" ".join(args[2:])} (exit {code})\n{out}'
+
+
+def chunks(text, size):
+    """splits text at line ends into pieces of at most size characters (a longer line is cut)"""
+    out, cur = [], ''
+    for line in text.splitlines(keepends=True):
+        while len(line) > size:
+            if cur:
+                out.append(cur)
+                cur = ''
+            out.append(line[:size])
+            line = line[size:]
+        if len(cur) + len(line) > size:
+            out.append(cur)
+            cur = ''
+        cur += line
+    if cur or not out:
+        out.append(cur)
+    return out
 
 
 # ---------------------------------------------------------------- Salad
@@ -534,6 +572,13 @@ class Worker:
             text = bench(self.d, self.work, info)
             say('benchmark:\n' + text)
             self.report('bench', text)
+        if env('DFPRP_TUNE') == '1':
+            say('running tools/tune.sh (about 6 minutes)')
+            text = tune(self.d, self.work)
+            say('tune.sh:\n' + text)
+            parts = chunks(text, 3800)   # the server keeps at most 4000 characters per report
+            for k, part in enumerate(parts):
+                self.report('bench', f'tune part {k + 1}/{len(parts)}\n{part}')
         failed = []   # exponents that failed here since the last success
         while not STOP.is_set():
             self.flush_pending()
