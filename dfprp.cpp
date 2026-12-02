@@ -4,6 +4,8 @@
 // FFT length L = 2^k. Gerbicz error check; checkpoint/resume.
 // usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]
 //              [--fused]   (chain squarings with the carryFused kernel: two kernels per squaring instead of three)
+//              [-wg k] [-wgt k] [-tg k]   (tuning: work-items per group of the line kernels and of the tail
+//                                          kernels, tail columns per group; defaults 128, 128, 2)
 //        dfprp -bench [-dev i] [-quick] [-out file.json]
 // env:   DFPRP_BACKEND=opencl (use OpenCL even on NVIDIA when built with DFPRP_CUDA)
 // build: OpenCL only, or add -DDFPRP_CUDA and link -lcuda -lnvrtc to run on NVIDIA GPUs through CUDA
@@ -285,7 +287,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "-bench") return runBench(argc, argv);
     if (argc < 2) {
         std::printf("usage: dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gec_block] [-nogec] [-fresh] [-dev i]\n"
-                    "             [--fp64 | --fp32] [--fused]\n"
+                    "             [--fp64 | --fp32] [--fused] [-wg k] [-wgt k] [-tg k]\n"
                     "       dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32] [--fused]\n");
         return 1;
     }
@@ -302,6 +304,7 @@ int main(int argc, char** argv) {
     bool gec = true, resume = true;
     int fp64Arg = -1;  // -1: FP64 on GPUs with full-rate FP64, FP32+M31 elsewhere; --fp64 / --fp32 force one
     bool fused = false;  // --fused: chain squarings with carryFused
+    int wgArg = 0, wgtArg = 0, tgArg = 0;  // -wg, -wgt, -tg: 0 = default
     for (; ai < argc; ++ai) {
         std::string a = argv[ai];
         if (a == "--fp64" || a == "-fp64") fp64Arg = 1;
@@ -315,6 +318,9 @@ int main(int argc, char** argv) {
         else if (a == "-nogec") gec = false;
         else if (a == "-fresh") resume = false;
         else if (a == "--fused" || a == "-fused") fused = true;
+        else if (a == "-wg" && ai + 1 < argc) wgArg = std::atoi(argv[++ai]);
+        else if (a == "-wgt" && ai + 1 < argc) wgtArg = std::atoi(argv[++ai]);
+        else if (a == "-tg" && ai + 1 < argc) tgArg = std::atoi(argv[++ai]);
         else { logFatal("bad arg %s", a.c_str()); return 1; }
     }
     // ---- GPU: CUDA on NVIDIA (when built with DFPRP_CUDA), OpenCL otherwise. The arithmetic mode: FP64 on GPUs with
@@ -368,7 +374,9 @@ int main(int argc, char** argv) {
         }
     }
     // four-step layout: W x H complex elements (W = 512 lines, wider when H would pass 1024), TG tail columns per
-    // work-group, WG work-items; W=512 TG=2 WG=128 was the fastest on Kaggle T4
+    // work-group, WG work-items; W=512 TG=2 WG=128 was the fastest on Kaggle T4. -wg / -wgt / -tg override them:
+    // a big card (V100) runs a 256K test far below its capacity, so the time of a kernel is the time of one
+    // work-group, and more work-items per group shorten that.
     const uint64_t NC = L / 2;
     uint32_t W = 512;
     while (W > 2 && (NC % W != 0 || NC / W < 2)) W >>= 1;
@@ -376,9 +384,23 @@ int main(int argc, char** argv) {
     const uint32_t H = (uint32_t)(NC / W);
     uint32_t TGc = 2;
     while (TGc > 1 && (2 * TGc * H > 2048 || (W / 2) % TGc)) TGc >>= 1;  // tail LDS = 32 * TG * H bytes
-    const uint32_t WGc = 128;
-    logInfo("n=%u c=%lld  L=%llu (%.3f bits/word)  W=%u H=%u TG=%u WG=%u  [%s]", n, cc, (unsigned long long)L,
-            (double)n / L, W, H, TGc, WGc, fp64 ? "FP64" : "FP32+M31");
+    if (tgArg) {
+        if (tgArg < 1 || (tgArg & (tgArg - 1)) || (W / 2) % (uint32_t)tgArg || 2ull * tgArg * H > 2048) {
+            logFatal("-tg %d: must be a power of two dividing W/2 = %u with 2*tg*H <= 2048 (H = %u)", tgArg, W / 2, H);
+            return 1;
+        }
+        TGc = (uint32_t)tgArg;
+    }
+    const uint32_t WGc = wgArg ? (uint32_t)wgArg : 128, WGTc = wgtArg ? (uint32_t)wgtArg : WGc;
+    for (uint32_t v : {WGc, WGTc})
+        if (v < 16 || (v & (v - 1)) || v > gpu->maxWG) {
+            logFatal("-wg / -wgt %u: must be a power of two from 16 to %u on this device", v, (unsigned)gpu->maxWG);
+            return 1;
+        }
+    char wgt[32] = "";
+    if (WGTc != WGc) std::snprintf(wgt, sizeof(wgt), " WGT=%u", WGTc);
+    logInfo("n=%u c=%lld  L=%llu (%.3f bits/word)  W=%u H=%u TG=%u WG=%u%s  [%s]", n, cc, (unsigned long long)L,
+            (double)n / L, W, H, TGc, WGc, wgt, fp64 ? "FP64" : "FP32+M31");
     // radix-8/4/2 Stockham stages of a power-of-two line FFT, as STW(R, PS) / STH(R, PS) items for dfprp.cl
     auto stages = [](uint32_t P, const char* tag) {
         std::string out;
@@ -416,8 +438,8 @@ int main(int argc, char** argv) {
         char b[512];
         std::snprintf(b, sizeof(b),
                       "#define W %uu\n#define H %uu\n#define NEXP %uu\n#define CC %lldL\n#define TG %uu\n#define NH %uu\n"
-                      "#define WG %u\n#define MU %uu\n#define LOGN %uu\n",
-                      W, H, n, cc, TGc, NH, WGc, MUc, ilog2(NC));
+                      "#define WGW %u\n#define WGT %u\n#define MU %uu\n#define LOGN %uu\n",
+                      W, H, n, cc, TGc, NH, WGc, WGTc, MUc, ilog2(NC));
         std::string src = b;
         if (dig16) src += "#define DIG16 1\n";
         if (fp64) src += "#define FP64 1\n";
@@ -599,14 +621,17 @@ int main(int argc, char** argv) {
     gpu->setArg(kCF, 8, bIT);
     gpu->setArg(kCF, 9, bFlags);
 
-    const size_t WGS = WGc;
+    const size_t WGS = WGc, WGTS = WGTc;
     const size_t gF = H, gT = W / (2 * TGc), gI = H;  // work-groups per kernel
     GpuBuf curF, curFout, curI;
     int curMul = -1;
     bool profNow = false;
     double tF = 0, tT = 0, tI = 0, tCF = 0;
     long long nprof = 0;
-    auto enq = [&](GpuKernel k, size_t groups, double* acc) { gpu->launch(k, groups, WGS, profNow ? acc : nullptr); };
+    auto enq = [&](GpuKernel k, size_t groups, double* acc) {
+        const bool tailK = k.id == kT.id || k.id == kTF.id || k.id == kTM.id;
+        gpu->launch(k, groups, tailK ? WGTS : WGS, profNow ? acc : nullptr);
+    };
     auto fwd = [&](Num a, GpuBuf out) {
         if (!(curF == a.D)) {
             gpu->setArg(kF, 0, a.D);

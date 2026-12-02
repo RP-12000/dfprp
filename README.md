@@ -61,6 +61,7 @@ are refused.
 
 ```
 dfprp n [c=25] [-L log2L] [-iters k] [-report k] [-prof] [-B gerbicz_block] [-nogec] [-fresh] [-dev i] [--fp64 | --fp32] [--fused]
+        [-wg k] [-wgt k] [-tg k]
 dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32] [--fused]
 ```
 
@@ -70,7 +71,11 @@ dfprp -bench [-dev i] [-quick] [-out file.json] [--fp64 | --fp32] [--fused]
   line FFT and carries of one squaring and the forward line FFT of the next in one launch (one work-group per line,
   as in gpuowl): two kernels per squaring instead of three, and the digits do not travel to memory and back. Same
   residues as without it; if a work-group cannot get its neighbours' carries in time, the block is redone without
-  it. Not yet timed on NVIDIA cards.
+  it. On a V100 (FP64, 256K) it measured about 3% faster.
+* `-wg k`, `-wgt k`, `-tg k` (tuning): work-items per work-group of the line kernels (default 128) and of the tail
+  kernels (default = `-wg`), and tail columns per work-group (default 2). A large card runs a 256K test far below
+  its capacity, so a kernel takes as long as one work-group does; more work-items per group can shorten that.
+  The residues do not depend on these.
 
 * Every line dfprp prints starts with the UTC time and a level (INFO, WARN, FATAL), as in Mass Prime Siever's log:
   `2026-11-25 06:18:45 UTC+0 [INFO] RES64 7490970688C5F822`.

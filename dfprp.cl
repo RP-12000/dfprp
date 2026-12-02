@@ -11,7 +11,8 @@
 // 2 and c = 25 have odd order, so the DWT weights 2^(k/L) and c^(j/L) exist in GF(p).
 // The same source is compiled as OpenCL C or, with DFPRP_CUDA defined, as CUDA C++ (NVRTC); the macros below
 // hide the differences, so the kernel code uses only scalar components and these helpers.
-// Compile-time constants: W, H, NEXP, CC, TG, NH, WG, WSTAGES, HSTAGES, MU (= L^-1 mod 31), LOGN (= log2 N).
+// Compile-time constants: W, H, NEXP, CC, TG, NH, WGW, WGT, WSTAGES, HSTAGES, MU (= L^-1 mod 31), LOGN (= log2 N).
+// WG = work-items per work-group: WGW in the line kernels (fwdW, invW, carryFused), WGT in the tail kernels.
 // DIG16 (set by the host when no digit is wider than 16 bits): digits are stored as 16-bit pairs.
 // Carries: the carry out of element m is c1 ~ bits/word + log2(c) + 13 bits. It is split into lo (|lo| < 2^(e-1),
 // e = width of digits 2m+2 and 2m+3, added at digit 2m+2 of element m+1) and q2 = round(c1 / 2^e) (added at digit
@@ -89,9 +90,7 @@ typedef long CS;  // packed carry
 
 #define NC (W * H)
 #define LL (2 * NC)
-#ifndef WG
-#define WG 64
-#endif
+#define WG WGW
 #define WS 512u  // weight table split: j = jh * WS + jl
 
 // ---- packed carries: lo in bits 24..63, q2 in bits 0..23 (two's complement)
@@ -323,6 +322,8 @@ DEVFN void mulpair(C* Vk, C* Vn, C Uk, C Un, C t2) {
     *Vn = cadd(conjg(E), muli(conjg(O)));
 }
 
+#undef WG
+#define WG WGT
 DEVFN uint tcol(uint g, uint arr) {
     uint c = g * TG + (arr < TG ? arr : arr - TG);
     return arr < TG ? c : (c == 0 ? W / 2 : W - c);
@@ -392,6 +393,8 @@ KERNEL tailMul(GLOBAL C* A, GLOBAL const C* twH, GLOBAL const C* twN1, GLOBAL co
     LDS C s1[2 * TG * H];
     tailImpl(s1, A, Bf, twH, twN1, twN2, 2);
 }
+#undef WG
+#define WG WGW
 
 #ifndef FP64
 // exact value z from the FP32 approximation zf and the residue r = z mod p; err = distance of (zf - r)/p from an

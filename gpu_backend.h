@@ -32,6 +32,7 @@ public:
     // the card's UUID as nvidia-smi writes it ("GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"); "" when the driver gives
     // none. It names the physical card: on Kaggle or Colab each session gets another one.
     std::string uuid;
+    size_t maxWG = 1024;  // largest work-group (CUDA: threads per block)
     // compiles source (the backend adds its own defines); returns false and fills log on error
     virtual bool build(const std::string& src, std::string& log) = 0;
     virtual GpuKernel kernel(const char* name) = 0;
@@ -102,6 +103,7 @@ public:
         clGetDeviceInfo(dev, CL_DEVICE_MAX_CLOCK_FREQUENCY, sizeof(clk), &clk, nullptr);
         clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, nullptr);
         clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(gmem), &gmem, nullptr);
+        clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(maxWG), &maxWG, nullptr);
         nm[sizeof(nm) - 1] = ver[sizeof(ver) - 1] = drv[sizeof(drv) - 1] = '\0';  // in case a string was cut off
         name = nm;
         unsigned char ub[16];  // cl_khr_device_uuid: CL_DEVICE_UUID_KHR = 0x106A, 16 bytes
