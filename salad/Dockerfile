@@ -17,6 +17,13 @@ RUN g++ -O2 -std=c++17 -DCL_USE_DEPRECATED_OPENCL_1_1_APIS -DCL_USE_DEPRECATED_O
       /usr/local/cuda/lib64/libnvrtc.so /usr/local/cuda/lib64/stubs/libcuda.so -Wl,-rpath,/opt/dfprp/lib \
     && mkdir -p /out/lib && cp dfprp dfprp.cl /out/ \
     && cp -a /usr/local/cuda/lib64/libnvrtc.so.* /usr/local/cuda/lib64/libnvrtc-builtins.so.* /out/lib/
+# BENCH ONLY (branch bench-linepass): the patched dfprp from bench/new, same flags, into /opt/dfprp/new/
+COPY bench/new/dfprp.cpp bench/new/dfprp.cl /src/new/
+RUN cp gpu_backend.h logline.h new/ && cd new \
+    && g++ -O2 -std=c++17 -DCL_USE_DEPRECATED_OPENCL_1_1_APIS -DCL_USE_DEPRECATED_OPENCL_1_2_APIS -DDFPRP_CUDA \
+      -I/usr/local/cuda/include dfprp.cpp -o dfprp -L/usr/local/cuda/lib64 -lOpenCL \
+      /usr/local/cuda/lib64/libnvrtc.so /usr/local/cuda/lib64/stubs/libcuda.so -Wl,-rpath,/opt/dfprp/lib \
+    && mkdir -p /out/new && cp dfprp dfprp.cl /out/new/
 
 FROM nvidia/cuda:${CUDA}-base-ubuntu22.04
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ocl-icd-libopencl1 \
@@ -24,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 ocl-icd
     && mkdir -p /etc/OpenCL/vendors && echo libnvidia-opencl.so.1 > /etc/OpenCL/vendors/nvidia.icd
 COPY --from=build /out/ /opt/dfprp/
 COPY salad/salad_worker.py tools/tune.sh /opt/dfprp/
+COPY bench/bench.sh /opt/dfprp/bench.sh
 # NVIDIA_DISABLE_REQUIRE: start on hosts whose driver is older than CUDA 12.8 too (the OpenCL fallback covers them)
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
