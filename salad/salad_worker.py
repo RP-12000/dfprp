@@ -714,7 +714,7 @@ class Worker:
         sys.exit(1)
 
     def main(self):
-        say(f'dfprp Salad worker {VERSION}; work server {self.api.url}; results as "{self.name} - <GPU UUID>"')
+        say(f'dfprp Salad worker {VERSION}; work server {self.api.url}; results as "{self.name} - GPU UUID" (the UUID is printed after the self-test)')
         self.flush_pending()
         mode = env('SELFTEST', 'full')
         info = {}
@@ -727,6 +727,7 @@ class Worker:
                 self.bad_node('self-test failed')
         self.who = f'{self.name} | {info.get("uuid") or "?"} | {info.get("device") or "?"} | ' \
                    f'{env("SALAD_MACHINE_ID", socket.gethostname())}'
+        say(f'GPU: {info.get("uuid") or "?"} | {info.get("device") or "?"}')
         backend = self.d.env.get('DFPRP_BACKEND') or info.get('backend') or 'default'
         self.report('start', f'worker {VERSION}, backend {backend}, self-test {mode}')
         if env('DFPRP_BENCH') == '1':
