@@ -185,13 +185,13 @@ async function lease(env, b) {
   const t = now();
   const id = crypto.randomUUID();
   // one statement, so atomic: a lease that ran out first (its machine was preempted or died; it usually has a
-  // checkpoint), else the smallest n not started
+  // checkpoint), else the oldest inserted todo row
   const row = await env.DB.prepare(
     `UPDATE exps SET prev_state = state, prev_worker = worker,
        state = 'leased', lease_id = ?1, lease_until = ?2, worker = ?3, leases = leases + 1
      WHERE rowid = COALESCE(
        (SELECT rowid FROM exps WHERE state = 'leased' AND lease_until < ?4 ORDER BY lease_until LIMIT 1),
-       (SELECT rowid FROM exps WHERE state = 'todo' ORDER BY n LIMIT 1))
+       (SELECT rowid FROM exps WHERE state = 'todo' ORDER BY rowid LIMIT 1))
      RETURNING n, c, prev_state, prev_worker, ck_gen, ck_parts, ck_bytes, ck_chars, ck_sha256, ck_iter`)
     .bind(id, t + leaseSeconds, worker, t).first();
   if (!row) {
@@ -381,7 +381,8 @@ async function addExps(env, url, t) {
   const stamp = now();
   for (let i = 0; i < list.length; i += 5000) {
     const r = await env.DB.prepare(
-      `INSERT OR IGNORE INTO exps (n, c, added_at) SELECT value, ?2, ?3 FROM json_each(?1)`)
+      `INSERT OR IGNORE INTO exps (n, c, added_at)
+       SELECT value, ?2, ?3 FROM json_each(?1) ORDER BY CAST(key AS INTEGER)`)
       .bind(JSON.stringify(list.slice(i, i + 5000)), c, stamp).run();
     added += r.meta.changes;
   }
@@ -446,7 +447,7 @@ async function status(env) {
   ]);
   const by = {};
   for (const r of counts.results) by[r.state] = r.k;
-  const next = await env.DB.prepare(`SELECT MIN(n) AS n FROM exps WHERE state = 'todo'`).first();
+  const next = await env.DB.prepare(`SELECT n FROM exps WHERE state = 'todo' ORDER BY rowid LIMIT 1`).first();
   // minutes per exponent by GPU model, from dfprp's own ms/iter (a resumed test's wall time covers only its last part);
   // with several tests at once on one GPU (gpu_slots) each test's ms/iter is divided by that number: the GPU's rate
   const gpus = await env.DB.prepare(

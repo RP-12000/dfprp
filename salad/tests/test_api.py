@@ -102,8 +102,8 @@ class Api(unittest.TestCase):
         st, r, _ = SRV.admin('POST', '/admin/add?c=25', text='12')
         self.assertEqual(st, 400)
         got = [self.lease()['n'] for _ in range(2)]
-        self.assertEqual(got, [4000037, 4000051])        # smallest n first
-        st, r, _ = SRV.admin('POST', '/admin/remove?c=25', text='4000037 4000061 4000099')
+        self.assertEqual(got, [4000099, 4000037])        # original insertion order, then the newly added item
+        st, r, _ = SRV.admin('POST', '/admin/remove?c=25', text='4000051 4000061 4000099')
         self.assertEqual(r['removed'], 2)                  # the leased one stays
         self.assertEqual(self.lease()['reason'], 'no work')
 

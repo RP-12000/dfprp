@@ -8,7 +8,7 @@ disappear at any moment without notice, so the work is organised around that:
  ─────────────────────────                         ─────────────────────────────────────────────────
  salad_worker.py                                   queue of exponents, leases, checkpoints, results
    1. self-test (known residues)  ── report ──────▶ events
-   2. lease an exponent           ◀──────────────── smallest n not started (or one whose lease ran out)
+   2. lease an exponent           ◀──────────────── oldest queued addition (or one whose lease ran out)
    3. download its checkpoint     ◀──────────────── latest checkpoint, if another node started it
    4. run dfprp; every new checkpoint (each passed Gerbicz check) ──▶ stored, gzip + base64, in 1 MB parts
       heartbeat every minute      ──────────────▶ lease extended (10 min without one: another node takes over)
