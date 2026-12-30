@@ -1,6 +1,7 @@
 // logline.h: every line dfprp prints starts with the UTC time and a level, as in Mass Prime Siever's log:
 //   2026-11-25 06:20:01 UTC+0 [INFO] Gerbicz check OK at iteration 1000000
 // INFO and WARN go to stdout, FATAL (the run stops) to stderr; each line is flushed at once.
+// 【中文】日志：每行以 UTC 时间和级别开头。INFO、WARN 输出到 stdout，FATAL（程序要退出）输出到 stderr。
 #pragma once
 #include <cstdarg>
 #include <cstdio>

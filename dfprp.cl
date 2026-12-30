@@ -19,6 +19,20 @@
 // 2m+4 of element m+2, almost always 0). Both are packed into one 64-bit word per element, lo in the upper 40 bits
 // and q2 in the low 24 bits, so the carry array costs 8 bytes per element whatever the word size.
 
+// ===================================================================================================================
+// 【中文导读】这个文件在 GPU 上运行。主机（dfprp.cpp）在运行时把它和一串 #define 拼起来交给显卡驱动编译。
+// 一次平方 = fwdW -> tail -> invW 三个 kernel（--fused 时 carryFused + tail 两个）：
+//   fwdW       每行（W 个复数）一个 work-group：加进位、乘权重、行 FFT、乘扭转因子
+//   tail       每个 work-group 几列：列 FFT、逐点平方（sqpair）、逆列 FFT
+//   invW       每行：去扭转、逆行 FFT、除权重、四舍五入、拆成数字和进位
+//   carryFused invW + 下一次的 fwdW 合成一个，进位通过显存在相邻行之间传递
+// 默认模式里每个"复数"是一个 float4：.x .y 是 FP32 复数（近似值），.z .w 是 GF(p^2) 元素的两个分量
+// （p = 2^31 - 1，按 uint 的位模式存在 float 里）。每一步运算两部分同时做，最后用精确的模 p 余数
+// 和 FP32 近似值拼出精确的整数（见 hround）。FP64 模式里"复数"就是普通的 double2。
+// -------------------------------------------------------------------------------------------------------------------
+// 下面这些宏让同一份源码既能当 OpenCL C 编译（AMD、Intel、NVIDIA 的 OpenCL），
+// 也能当 CUDA C++ 编译（NVIDIA 的 NVRTC，此时主机会先定义 DFPRP_CUDA）。
+// ===================================================================================================================
 #ifdef DFPRP_CUDA
 typedef unsigned int uint;
 typedef unsigned long long ulong;  // long is 64-bit on the LP64 Linux targets
@@ -86,16 +100,19 @@ typedef long CS;  // packed carry
 #define atom_or atomic_or
 #endif
 
+// NC = 复数元素个数 = W*H；LL = 实数长度 L = 2*NC；WS = 权重表的拆分大小
 #define NC (W * H)
 #define LL (2 * NC)
 #define WG WGW
 #define WS 512u  // weight table split: j = jh * WS + jl
 
+// 进位打包：一个 64 位整数里放两个进位，高 40 位是 lo（加到下一个元素），低 24 位是 q2（加到下下个元素）
 // ---- packed carries: lo in bits 24..63, q2 in bits 0..23 (two's complement)
 DEVFN CS packCY(long lo, long q2) { return (CS)(((ulong)lo << 24) | ((ulong)q2 & 0xFFFFFFul)); }
 DEVFN long cyLo(CS v) { return (long)(v >> 24); }
 DEVFN long cyHi(CS v) { return (long)((CS)((ulong)v << 40) >> 40); }
 
+// 【中文】复数基本运算：加、减、乘、共轭、乘 -i 或 +i（mulmi）、乘 i、除以 2、乘 1/sqrt2
 #ifdef FP64
 // ---- FP64 mode: double-precision complex values
 typedef double df;     // weight table entry: the weight
@@ -116,6 +133,11 @@ typedef float4 C;
 #define MP 0x7FFFFFFFu
 #define SQRT1_2F 0.70710678118654752440f
 
+// 【中文】GF(p) 运算，p = 2^31 - 1。关键是 2^31 ≡ 1 (mod p)：
+//   mred：x = hi * 2^31 + lo ≡ hi + lo，所以把最高位加回低 31 位就完成取模（结果可能等于 p，也代表 0）
+//   mmul：62 位乘积拆成低 31 位和高 31 位相加，再 mred 一次
+//   mrot：乘 2^s 就是 31 位里循环左移 s 位
+//   mhalf：除以 2：偶数直接右移；奇数 x 等于 (x + p)/2 = (x >> 1) + 2^30
 // ---- GF(p) arithmetic on values in [0, p] (p itself also stands for 0)
 DEVFN uint mred(uint x) { return (x & MP) + (x >> 31); }
 DEVFN uint madd(uint a, uint b) { return mred(a + b); }
@@ -128,6 +150,7 @@ DEVFN uint mmul(uint a, uint b) {
 DEVFN uint mrot(uint x, uint s) { return s ? (((x << s) & MP) | (x >> (31 - s))) : x; }  // x * 2^s, s < 31
 DEVFN uint mhalf(uint x) { return (x >> 1) | ((x & 1u) << 30); }                     // x / 2
 
+// 【中文】混合复数：MKH 把 FP32 实部虚部 + GF(p^2) 实部虚部装进一个 float4；每个运算对两部分各做一遍
 // ---- hybrid complex values
 DEVFN C MKH(float fx, float fy, uint mx, uint my) { return F4(fx, fy, U2F(mx), U2F(my)); }
 DEVFN uint MRE(C a) { return F2U(a.z); }
@@ -149,6 +172,8 @@ DEVFN C chalf(C a) { return MKH(a.x * 0.5f, a.y * 0.5f, mhalf(MRE(a)), mhalf(MIM
 DEVFN C csqrthalf(C a) { return MKH(a.x * SQRT1_2F, a.y * SQRT1_2F, mrot(MRE(a), 15), mrot(MIM(a), 15)); }
 #endif
 
+// 【中文】小 DFT（"蝶形"）：dft2 / dft4 / dft8 直接写出长度 2、4、8 的 DFT。dir = 1 正变换，-1 逆变换。
+// dft8 = 两个 dft4（偶数位、奇数位）+ 乘旋转因子 w8^1 = (1 - i)/sqrt2、w8^2 = -i、w8^3 + 合并
 DEVFN void dft2(C* x) { C t = x[0]; x[0] = cadd(t, x[1]); x[1] = csub(t, x[1]); }
 DEVFN void dft4(C* x, int dir) {
     C v0 = cadd(x[0], x[2]), v1 = csub(x[0], x[2]), v2 = cadd(x[1], x[3]), v3 = mulmi(csub(x[1], x[3]), dir);
@@ -166,6 +191,8 @@ DEVFN void dft8(C* x, int dir) {
     for (int q = 0; q < 4; ++q) { x[q] = cadd(e[q], o[q]); x[q + 4] = csub(e[q], o[q]); }
 }
 
+// 【中文】基 3、基 5 的 DFT（只在 FP64 模式、长度是 9/8、5/4、3/2 乘 2 的幂时用）。
+// GF(p^2) 里不一定有 3 次、5 次单位根，所以 FP32 + M31 模式不支持这些长度。
 // radix 3 and 5 (FP64 mode only: lengths 9/8, 5/4 and 3/2 times a power of two)
 #ifdef FP64
 #define SIN3 0.86602540378443864676   // sin(2 pi / 3)
@@ -198,6 +225,12 @@ DEVFN void dft5(C* x, int dir) {
 #define DFT_ODD(x, R, dir) {}
 #endif
 
+// 【中文】Stockham 形式的 FFT 一级（宏，不能在中间插注释，所以说明写在这里）：
+//   数据在 LDS（同一个 work-group 的线程共享的片上内存，比显存快得多）里，共 NB 个长度 P 的数组。
+//   每个线程负责一个或几个蝶形：读入 R 个相距 P/R 的元素 -> BARRIER（等所有线程都读完，才能覆盖）->
+//   乘旋转因子 tw -> 做基 R 的小 DFT -> 写到新位置 j = (i - k)*R + k 起、间隔 PS 的 R 个位置 -> BARRIER。
+//   PS 是"已经完成的子长度"，每一级乘以 R；log_R(P) 级之后就是完整的 FFT，而且顺序已经是自然顺序，
+//   不需要另外做位反转（bit reversal）。
 // One Stockham stage, in place in local memory a (NB arrays of length P), radix R (8, 5, 4, 3 or 2), sub-length PS.
 // tw[j] = exp(-2 pi i j / P).
 #define FFT_STAGE(a, P, NB, R, PS, tw, dir)                                                          \
@@ -234,6 +267,7 @@ DEVFN void dft5(C* x, int dir) {
         }                                                                                            \
         BARRIER();                                                                                   \
     }
+// WSTAGES / HSTAGES 由主机生成，例如 "STW(8,1) STW(8,8) STW(8,64)" 就是长度 512 = 8*8*8 的三级
 // WSTAGES / HSTAGES expand to a list of STW(R, PS) / STH(R, PS) items (host generated). NB_ must be #defined
 // to a literal around each use.
 #define STW(R, PS) FFT_STAGE(a_, W, NB_, R, PS, tw_, dir_)
@@ -241,6 +275,8 @@ DEVFN void dft5(C* x, int dir) {
 #define FFTW_RUN(a, tw, dir) { LOCAL C* a_ = (a); GLOBAL const C* tw_ = (tw); const int dir_ = (dir); WSTAGES }
 #define FFTH_RUN(a, tw, dir) { LOCAL C* a_ = (a); GLOBAL const C* tw_ = (tw); const int dir_ = (dir); HSTAGES }
 
+// 【中文】数字位置与权重。PT 表每个元素一个 32 位字（由主机算好），字段见下面的 PT_* 宏。
+// 权重 = 两张小表（WH[jh]、WL[jl]，j = jh*512 + jl）相乘，再乘 2^ce 补上整数部分。
 // ---- digit positions and weights.  B(j) = ceil(n j / L) is the bit position of digit j. For element m (digits 2m
 // and 2m+1) the host packs what the kernels need into one word, PT[h * W + w] with m = h + H w:
 //   bits 0-1, 2-3      ce of digit 2m, 2m+1: the weight is the table product times 2^ce
@@ -276,6 +312,7 @@ DEVFN uint iwgtM(GLOBAL const df* wt, uint j, uint rot) {  // includes 1/N = 2^-
 DEVFN uint tomod(long d) { return d < 0 ? (uint)(d + MP) : (uint)d; }  // |d| < p
 #endif
 
+// 【中文】平衡取余：把 v 拆成 d + carry * 2^b，其中 d 在 [-2^(b-1), 2^(b-1)) 里（"四舍五入"式的取余）
 DEVFN long bal(long v, uint b, long* carry) {
     const long base = 1L << b, hb = base >> 1;
     long d = ((v + hb) & (base - 1)) - hb;
@@ -283,6 +320,8 @@ DEVFN long bal(long v, uint b, long* carry) {
     return d;
 }
 
+// 【中文】四步法的扭转因子 w_NC^e：e 可以到 NC-1，存整张表太大，所以拆成 e = (e / W)*W + e % W，
+// 用两张小表相乘。
 // twN1[i] = w_N^i for i < W ; twN2[i] = w_N^(W i) = w_H^i for i < H
 DEVFN C twN(GLOBAL const C* twN1, GLOBAL const C* twN2, uint e) { return cmul(twN1[e % W], twN2[e / W]); }
 #define TWN(e) twN(twN1, twN2, (e))
@@ -300,6 +339,7 @@ DEVFN C twN(GLOBAL const C* twN1, GLOBAL const C* twN2, uint e) { return cmul(tw
 #define UNTWIST(v, e) cmul((v), conjg(TWN(e)))
 #endif
 
+// 【中文】正变换前：数字乘权重。FP32 部分乘实数权重；GF(p) 部分乘对应的 GF(p) 权重（负数先加 p 变成 [0, p)）。
 // digits (d0, d1) of complex element m -> weighted value
 #ifdef FP64
 DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
@@ -318,6 +358,11 @@ DEVFN C weighed(GLOBAL const df* WT, uint pt, uint m, long d0, long d1) {
 }
 #endif
 
+// 【中文】fwdW：一个 work-group 处理一行 h（W 个复数元素）。
+//   1. 每个线程取几个元素 m：把前一个元素的 lo 进位和前前个元素的 q2 进位加到数字 2m 上
+//      （m = 0、1 时进位来自数的最高端，绕回来要乘 c，因为 2^n ≡ c），平衡一下，乘权重，放进 LDS；
+//   2. 在 LDS 里做长度 W 的行 FFT；
+//   3. 乘扭转因子 w_NC^(h * kw)，写回显存 A。
 KERNEL fwdW(GLOBAL const DT* D, GLOBAL const CS* CY, GLOBAL const df* WT, GLOBAL C* A,
             GLOBAL const C* twW, GLOBAL const C* twN1, GLOBAL const C* twN2, GLOBAL const uint* PT) {
     LDS C s1[W];
@@ -344,6 +389,11 @@ KERNEL fwdW(GLOBAL const DT* D, GLOBAL const CS* CY, GLOBAL const df* WT, GLOBAL
     for (uint kw = t; kw < W; kw += WG) A[h * W + kw] = TWIST(s1[kw], h * kw);
 }
 
+// 【中文】实数 FFT 的配对平方。长度 L 的实数序列 x 被打包成 NC = L/2 个复数 z_m = x_(2m) + i x_(2m+1)。
+// 复数 FFT 得到 Z_k 后：偶数位部分的频谱 E_k = (Z_k + conj(Z_(NC-k)))/2，
+//                      奇数位部分的频谱 O_k = (Z_k - conj(Z_(NC-k)))/(2i)。
+// 平方后的序列，它的偶数位频谱是 E^2 + w_NC^k * O^2，奇数位频谱是 2 E O；再打包成 E' + i O'。
+// 所以频率 k 和 NC-k 必须一起处理，结果写回这两个位置。t2 = w_NC^k。mulpair 是两个不同的数相乘的版本。
 // square step for a pair (k, N-k): Vk, Vn in/out. t2 = w_N^k.
 DEVFN void sqpair(C* Vk, C* Vn, C t2) {
     C a = *Vk, b = conjg(*Vn);
@@ -368,10 +418,14 @@ DEVFN void mulpair(C* Vk, C* Vn, C Uk, C Un, C t2) {
 
 #undef WG
 #define WG WGT
+// 【中文】tail 的 work-group g 取哪些列：TG 列 c = g*TG ... 加上它们的"镜像列" W - c
+// （第 0 列的镜像是第 W/2 列）。因为频率 k = c + W*kh 的配对 NC-k 正好在列 W - c、行 H-1-kh。
 DEVFN uint tcol(uint g, uint arr) {
     uint c = g * TG + (arr < TG ? arr : arr - TG);
     return arr < TG ? c : (c == 0 ? W / 2 : W - c);
 }
+// 【中文】tail 的主体：读 2*TG 列到 LDS -> 列 FFT -> （mode 0）配对平方 / （mode 2）配对相乘 / （mode 1）直接写回
+// -> 逆列 FFT -> 写回显存。g = 0 那组还要处理第 0 列和第 W/2 列内部的配对（它们和自己配对）。
 // mode 0: square, 1: forward column FFT only, 2: multiply by Bf (already forward)
 DEVFN void tailImpl(LOCAL C* s1, GLOBAL C* A, GLOBAL const C* Bf, GLOBAL const C* twH, GLOBAL const C* twN1,
                     GLOBAL const C* twN2, const int mode) {
@@ -427,6 +481,7 @@ DEVFN void tailImpl(LOCAL C* s1, GLOBAL C* A, GLOBAL const C* Bf, GLOBAL const C
     }
 }
 
+// 三个入口：tail 平方；tailFwd 只做正向列 FFT（为相乘准备第二个数）；tailMul 乘以 Bf
 KERNEL tail(GLOBAL C* A, GLOBAL const C* twH, GLOBAL const C* twN1, GLOBAL const C* twN2) {
     LDS C s1[2 * TG * H];
     tailImpl(s1, A, A, twH, twN1, twN2, 0);
@@ -443,6 +498,9 @@ KERNEL tailMul(GLOBAL C* A, GLOBAL const C* twH, GLOBAL const C* twN1, GLOBAL co
 #define WG WGW
 
 #ifndef FP64
+// 【中文】混合模式的核心：精确值 z = r + p * q，r = z mod p（来自 GF(p) 部分，精确），
+// q = round((zf - r)/p)（来自 FP32 近似值）。只要 FP32 的误差小于 p/2，q 就是对的。
+// err = (zf - r)/p 离最近整数的距离，就是 maxerr，必须远小于 0.5。
 // exact value z from the FP32 approximation zf and the residue r = z mod p; err = distance of (zf - r)/p from an
 // integer (must stay well below 0.5)
 DEVFN long hround(float zf, uint r, float* err) {
@@ -454,6 +512,9 @@ DEVFN long hround(float zf, uint r, float* err) {
 }
 #endif
 
+// 【中文】逆变换后：除以权重（逆权重表），四舍五入得到整数 r0、r1（数字 2m、2m+1 的卷积值，可能有四十多位），
+// 乘 mulc（1 或 3），平衡成本位宽度的数字，进位 c1 拆成 lo（给元素 m+1）和 q2（给元素 m+2）。
+// 返回这两个数字的舍入误差中较大的一个。
 // inverse half for element m of value v: rounded digits (d0, d1) and the split carry; returns the round-off
 DEVFN float unweigh(GLOBAL const df* WT, uint pt, uint m, C v, int mulc, int2* dig, long* cy) {
 #if DIAG & 4
@@ -486,6 +547,8 @@ DEVFN float unweigh(GLOBAL const df* WT, uint pt, uint m, C v, int mulc, int2* d
     return FMAXF(e0, e1);
 }
 
+// 【中文】invW：每行一个 work-group：去扭转因子 -> 逆行 FFT -> unweigh（四舍五入、拆数字和进位）
+// -> 写回数字 D 和进位 CY；整个 work-group 的最大误差用原子操作合并到全局 maxerr。
 KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT, GLOBAL const C* twW,
             GLOBAL const C* twN1, GLOBAL const C* twN2, const int mulc, GLOBAL uint* maxerr, GLOBAL const uint* PT) {
     LDS C s1[W];
@@ -511,6 +574,13 @@ KERNEL invW(GLOBAL const C* A, GLOBAL DT* D, GLOBAL CS* CY, GLOBAL const df* IWT
     if (t == 0) atom_max(maxerr, lerr);
 }
 
+// 【中文】carryFused：把一次平方的 invW 和下一次平方的 fwdW 合成一个 kernel。
+// 难点是进位：第 h 行的元素需要第 h-1、h-2 行的进位，而这些行由别的 work-group 同时在算。
+// 做法：每个 work-group 算完自己那行的进位后写到 SH，并把 flags[h] 设为本次的编号 epoch（"我好了"）；
+// 然后等 flags[h-1]、flags[h-2] 也变成 epoch，再读它们的进位，继续做正变换。
+// 第 0、1 行需要最后两行的进位，所以第 0、1 组只发布进位就结束，另外多开两个 work-group（H、H+1）重新算这两行，等到进位后再做正变换。
+// 如果驱动没有按顺序启动 work-group，等待可能永远等不到，所以最多等 SPIN_MAX 次，
+// 超时就设 flags[H] 报告失败，主机会不用这个 kernel 重算这一段。
 // ---- carryFused: invW of one squaring and fwdW of the next in one launch. The digits stay in registers; only the
 // carries pass through memory (SH, 8 bytes per element), because element m takes them from elements m-1 and m-2,
 // which are in lines h-1 and h-2. One work-group per line, H + 2 groups:

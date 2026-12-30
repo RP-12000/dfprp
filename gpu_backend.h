@@ -1,6 +1,9 @@
 // gpu_backend.h: the small GPU interface dfprp needs, implemented with OpenCL (any GPU) and, when compiled with
 // DFPRP_CUDA, with the CUDA driver API + NVRTC (NVIDIA). The kernel source is the same (dfprp.cl, written so it
 // compiles as OpenCL C and as CUDA C++); the CUDA build defines DFPRP_CUDA when compiling it with NVRTC.
+// 【中文】这个头文件把 dfprp 需要的 GPU 操作（编译、分配显存、读写、设参数、启动 kernel、等待）
+// 包成一个小接口 Gpu，有两种实现：GpuCL（OpenCL，任何显卡）和 GpuCUDA（CUDA 驱动 API + NVRTC，NVIDIA 卡）。
+// dfprp.cpp 只通过这个接口操作 GPU，所以不用关心底下是哪一种。
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -46,6 +49,8 @@ public:
     // groups x wg work-items; with profAcc the kernel's time (ms) is added to *profAcc (see flushProf)
     virtual void launch(GpuKernel k, size_t groups, size_t wg, double* profAcc) = 0;
     virtual void flushProf() = 0;  // add pending kernel times (ms) to their accumulators
+    // throttle：GPU 任务是异步排队的，CPU 排得比 GPU 算得快得多；每 256 次调用插一个标记，
+    // 并等上一个标记完成，这样队列里最多积压几百次平方的任务，不会占满内存
     virtual void throttle() = 0;   // keep the queue from growing without bound
     virtual void finish() = 0;
 };
@@ -65,6 +70,7 @@ inline std::string uuidText(const unsigned char* b) {
     } while (0)
 
 // ------------------------------------------------------------------ OpenCL
+// 【中文】OpenCL 实现：找到第 devIdx 块 GPU，建 context 和命令队列；build 在运行时编译 dfprp.cl
 class GpuCL : public Gpu {
     cl_context ctx = nullptr;
     cl_command_queue q = nullptr;
@@ -193,6 +199,8 @@ public:
 
 #ifdef DFPRP_CUDA
 // ------------------------------------------------------------------ CUDA (driver API + NVRTC)
+// 【中文】CUDA 实现：用 NVRTC 把同一份源码编译成 PTX，再由驱动加载。
+// 全速 FP64 的卡按 compute capability 判断（6.0 P100、7.0 V100、8.0 A100、9.0 H100、10.0 B200）。
 class GpuCUDA : public Gpu {
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
@@ -336,6 +344,7 @@ public:
 };
 #endif
 
+// 有 CUDA 就用 CUDA（除非环境变量 DFPRP_BACKEND=opencl），否则用 OpenCL
 inline std::unique_ptr<Gpu> makeGpu(int devIdx, bool prof) {
 #ifdef DFPRP_CUDA
     if (GpuCUDA::available()) return std::unique_ptr<Gpu>(new GpuCUDA(devIdx, prof));

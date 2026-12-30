@@ -2,6 +2,8 @@
 
 **All Purpose k·b^n+c PRP tester on GPU.** Version 1.0, developed on 2026.11.25 (the program prints this first).
 
+What it implements today: N = 2^n - c (k = 1, b = 2) with 1 <= c < 2^40; other values of c are refused. It has been verified for c = 25, the form of this project: against exact big-integer arithmetic for small n and against Prime95 for n up to 4.3M. Other k and b are not implemented yet.
+
 The GPU program is `dfprp` (sources `dfprp.cpp` and `dfprp.cl`; FP32 + M31 hybrid FFT): a Fermat PRP test, base 3, with the same residue Prime95
 reports for "PRP-3, residue-type 1". It runs through CUDA on NVIDIA GPUs (when built with `-DDFPRP_CUDA`) and
 through OpenCL on every other GPU. Open `dfprp.slnx` in Visual Studio 2026, or run `build.bat` (Release by default;
