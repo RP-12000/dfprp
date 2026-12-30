@@ -540,9 +540,12 @@ DEVFN float unweigh(GLOBAL const df* WT, uint pt, uint m, C v, int mulc, int2* d
     long d1 = bal(r1 * mulc + c0, PT_W1(pt), &c1);
     *dig = I2((int)d0, (int)d1);
     // split the carry: low part (one element's worth) for m+1, the rest for m+2
+    // e >= 1 and e <= 40 (checked on the host), so lo = c1 - q2 2^e fits the 40-bit field of packCY; q2 * 2^e is a
+    // product, not a left shift of a possibly negative q2 (undefined in C), and compiles to the same instruction.
+    // 【中文】e 在主机端检查过（1..40），lo 放得进 40 位；用乘法代替负数左移（C 里负数左移是未定义行为），编译结果一样。
     const uint e = PT_E(pt);
     const long q2 = (c1 + (1L << (e - 1))) >> e;
-    cy[0] = c1 - (q2 << e);
+    cy[0] = c1 - q2 * (1L << e);
     cy[1] = q2;
     return FMAXF(e0, e1);
 }

@@ -758,7 +758,9 @@ int main(int argc, char** argv) {
                 const uint32_t B0 = bpos(2 * m, ce0, rs0), B1 = bpos(2 * m + 1, ce1, rs1);
                 const uint32_t B2 = bpos(2 * m + 2, ce2, rs2), B4 = bpos(2 * m + 4, ce4, rs4);
                 const uint32_t w0 = B1 - B0, w1 = B2 - B1, e = B4 - B2;
-                if (w0 > 63 || w1 > 63 || e > 63 || e == 0) { logFatal("digit widths out of range"); return 1; }
+                // the low carry |lo| < 2^(e-1) goes into a 40-bit field (packCY), so e <= 40; the bits/word limits keep
+                // e <= 36, only a forced -len far too short can pass 40
+                if (w0 > 63 || w1 > 63 || e > 40 || e == 0) { logFatal("digit widths out of range"); return 1; }
                 PTAB[(size_t)h * W + w] =
                     ce0 | ce1 << 2 | wrot(ce0, rs0) << 4 | wrot(ce1, rs1) << 9 | w0 << 14 | w1 << 20 | e << 26;
             }
@@ -1154,38 +1156,89 @@ int main(int argc, char** argv) {
     //   代码里：Xs = 本段开头的 x（y_0 = 3 * Xs），Dg = d，Tg = d_(s-1) 的拷贝。
     const long long G = (long long)n - 41;
     long long it = 0;
-    // 【中文】存检查点：先写到 .tmp 文件，写完再改名，这样写到一半断电也不会损坏原来的检查点
+    // Checkpoint file: header (n, c, L, iteration; 4 x 8 bytes), the digits (int32 per digit), the carries (int64, two
+    // per element), and since 2026-12-30 a trailer of 16 bytes: CK_MAGIC and the FNV-1a 64-bit hash of everything
+    // before it. A resumed x is trusted by the Gerbicz check (the check starts from it), so a damaged checkpoint used
+    // to give a wrong result without any warning; now it is refused. Files without the trailer (older dfprp) are still
+    // read, and older dfprp reads the new files (it stops after the carries). The header is unchanged: the cloud
+    // workers read only those 32 bytes.
+    // 【中文】检查点文件：头（n、c、L、迭代数）+ 数字 + 进位，2026-12-30 起末尾再加 16 字节：标记 + 前面所有字节的
+    // FNV-1a 64 位哈希。Gerbicz 检查是从恢复出来的 x 开始验的，所以检查点坏了以前会悄悄算出错误结果；现在会拒绝它。
+    // 没有尾巴的旧文件照样能读，旧程序也能读新文件（读完进位就停，不管尾巴）。
+    // 存检查点：先写到 .tmp 文件，写完、确认没出错再改名，这样写到一半断电或磁盘满都不会毁掉原来的检查点。
+    const uint64_t CK_MAGIC = 0x3148534148504644ull;  // "DFPHASH1" read as little-endian bytes
+    auto ckHash = [](uint64_t h, const void* p, size_t bytes) {
+        const unsigned char* b = (const unsigned char*)p;
+        for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 0x100000001B3ull;
+        return h;
+    };
+    const uint64_t FNV0 = 0xCBF29CE484222325ull;
     auto saveCk = [&](long long iter) {
         flush();
         readD(X.D);
         readCY(X.CY);
         std::string tmp = std::string(ckname) + ".tmp";
         FILE* f = std::fopen(tmp.c_str(), "wb");
-        if (!f) return;
+        if (!f) { logWarn("could not write the checkpoint %s", tmp.c_str()); return; }
         uint64_t hdr[4] = {n, (uint64_t)cc, (uint64_t)L, (uint64_t)iter};
-        std::fwrite(hdr, 8, 4, f);
-        std::fwrite(Dh.data(), 4, Dh.size(), f);
-        std::fwrite(CYh.data(), 8, CYh.size(), f);
-        std::fclose(f);
+        uint64_t h = ckHash(FNV0, hdr, sizeof(hdr));
+        h = ckHash(h, Dh.data(), 4 * Dh.size());
+        h = ckHash(h, CYh.data(), 8 * CYh.size());
+        const uint64_t tail[2] = {CK_MAGIC, h};
+        bool ok = std::fwrite(hdr, 8, 4, f) == 4 && std::fwrite(Dh.data(), 4, Dh.size(), f) == Dh.size() &&
+                  std::fwrite(CYh.data(), 8, CYh.size(), f) == CYh.size() && std::fwrite(tail, 8, 2, f) == 2;
+        ok = std::fclose(f) == 0 && ok;
+        if (!ok) {  // keep the previous checkpoint rather than replace it by a cut-off file
+            std::remove(tmp.c_str());
+            logWarn("could not write the checkpoint %s (disk full?): the previous one is kept", tmp.c_str());
+            return;
+        }
         std::remove(ckname);
         if (std::rename(tmp.c_str(), ckname) != 0) logWarn("could not save the checkpoint %s", ckname);
     };
-    // 有检查点就从那里接着算（n、c、FFT 长度都要对得上）
-    if (resume) {
-        FILE* f = std::fopen(ckname, "rb");
-        if (f) {
-            uint64_t hdr[4];
-            if (std::fread(hdr, 8, 4, f) == 4 && hdr[0] == n && hdr[1] == (uint64_t)cc &&
-                hdr[2] == (uint64_t)L && std::fread(Dh.data(), 4, Dh.size(), f) == Dh.size() &&
-                std::fread(CYh.data(), 8, CYh.size(), f) == CYh.size()) {
-                writeD(X.D, Dh.data());
-                writeCY(X.CY, CYh.data());
-                it = (long long)hdr[3];
-                logInfo("resumed from %s at iteration %lld", ckname, it);
-            }
-            std::fclose(f);
+    // 有检查点就从那里接着算（n、c、FFT 长度都要对得上，哈希要对）。主文件不能用时，再试一次完整的 .tmp
+    // （改名前一刻被打断时只剩它）。
+    // readCk: x and the iteration from a checkpoint that matches n, c and L and is intact; false otherwise. The .tmp
+    // is used only when it is complete with a matching hash, and is passed over without a word otherwise.
+    bool ckRefused = false;
+    auto readCk = [&](const std::string& name, bool isTmp) {
+        FILE* f = std::fopen(name.c_str(), "rb");
+        if (!f) return false;
+        uint64_t hdr[4], tail[2];
+        const bool ours = std::fread(hdr, 8, 4, f) == 4 && hdr[0] == n && hdr[1] == (uint64_t)cc && hdr[2] == (uint64_t)L;
+        const bool whole = ours && std::fread(Dh.data(), 4, Dh.size(), f) == Dh.size() &&
+                           std::fread(CYh.data(), 8, CYh.size(), f) == CYh.size();
+        const size_t ntail = whole ? std::fread(tail, 8, 2, f) : 0;
+        const bool more = whole && std::fgetc(f) != EOF;
+        std::fclose(f);
+        if (!ours) return false;  // another test's file, or another FFT length (reported above)
+        if (isTmp && (ntail != 2 || tail[0] != CK_MAGIC)) return false;
+        if (!whole) {
+            logWarn("the checkpoint %s is incomplete: not used", name.c_str());
+            ckRefused = true;
+            return false;
         }
-    }
+        if (ntail == 0) {
+            logInfo("the checkpoint %s has no hash (written by an older dfprp): used as it is", name.c_str());
+        } else {
+            uint64_t h = ckHash(FNV0, hdr, sizeof(hdr));
+            h = ckHash(h, Dh.data(), 4 * Dh.size());
+            h = ckHash(h, CYh.data(), 8 * CYh.size());
+            if (ntail != 2 || tail[0] != CK_MAGIC || tail[1] != h || more) {
+                if (isTmp) return false;
+                logWarn("the checkpoint %s is DAMAGED (its hash does not match): not used", name.c_str());
+                ckRefused = true;
+                return false;
+            }
+        }
+        writeD(X.D, Dh.data());
+        writeCY(X.CY, CYh.data());
+        it = (long long)hdr[3];
+        logInfo("resumed from %s at iteration %lld", name.c_str(), it);
+        return true;
+    };
+    if (resume && !readCk(ckname, false) && !readCk(std::string(ckname) + ".tmp", true) && ckRefused)
+        logWarn("no usable checkpoint for 2^%u-%lld: starting from the beginning", n, cc);
     itl = itStart = it;
     int fails = 0;
     const long long S = (long long)GB * GB;
