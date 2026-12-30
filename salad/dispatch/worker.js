@@ -461,7 +461,7 @@ async function status(env) {
        SUM(json_extract(line, '$.errors.gerbicz')) AS gerbicz_errors
      FROM results GROUP BY gpu ORDER BY tests DESC`).all();
   return json({
-    ok: true, now: t, counts: by, next_todo: next.n, results: nres.k, last_result_id: nres.last,
+    ok: true, now: t, counts: by, next_todo: next ? next.n : null, results: nres.k, last_result_id: nres.last,
     gpus: gpus.results, leased: leased.results, errors: errors.results, prp: prp.results, mismatches: mism.results,
     recent_events: recent.results, settings,
   });
